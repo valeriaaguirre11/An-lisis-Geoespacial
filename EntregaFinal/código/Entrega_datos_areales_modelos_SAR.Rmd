@@ -1,0 +1,358 @@
+---
+title: "Análisis geoespacial — DRMI Bahía de Cispatá, La Balsa y Tinajones"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    mathjax: default
+---
+
+<style>
+body, pre, code, kbd, samp, .hljs { font-family: "Times New Roman", Times, serif !important; }
+</style>
+
+# 1. Modelos de regresión para dependencia espacial tipo SAR
+
+## 1.1. Planteamiento del análisis
+
+**Pregunta de investigación.** ¿En qué medida la zonificación ambiental explica la distribución espacial de las coberturas naturales del DRMI Bahía de Cispatá, La Balsa y Tinajones, considerando la dependencia espacial entre unidades vecinas?
+
+**Objetivo.** Evaluar la asociación entre la composición de la zonificación y la proporción de coberturas naturales, diferenciando la dependencia en la respuesta, los predictores y los errores. 
+
+La unidad de análisis es la celda de 1 km de lado recortada a la superficie de coberturas, excluyendo mares y océanos. 
+
+```{r sar-setup, message=FALSE}
+paquetes <- c('sf','dplyr','tidyr','ggplot2','spdep','spatialreg','knitr','lmtest')
+faltan <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly=TRUE)]
+if(length(faltan)) stop('Instalar primero: ', paste(faltan, collapse=', '))
+invisible(lapply(paquetes, library, character.only=TRUE))
+knitr::opts_chunk$set(fig.width=10, fig.height=6, dpi=160, message=FALSE, cache=FALSE)
+set.seed(2026)
+theme_set(theme_minimal(base_size=12, base_family='serif') + theme(plot.title=element_text(face='bold'), legend.position='bottom', panel.grid.minor=element_blank()))
+col_z <- c(Preservacion='#238443', Restauracion='#E5B94E', 'Uso sostenible'='#D98CB2')
+col_m <- c(OLS='#8C8C8C', SLX='#79A9A0', SEM='#D6A64B', 'SAR-Lag'='#3978A8', SDM='#226B55', SDEM='#9D78B4', SAC='#B76D50', GNS='#56627D')
+fp <- function(x) ifelse(is.na(x), NA_character_, ifelse(x<0.0001, '< 0,0001', formatC(x,digits=4,format='f',decimal.mark=',')))
+tabla <- function(x, titulo=NULL) {
+ for(k in intersect(names(x),c('p','p_valor'))) x[[k]] <- fp(x[[k]])
+ knitr::kable(x, digits=4, caption=titulo, row.names=FALSE)
+}
+fmt <- function(x,d=3) formatC(x, digits=d, format='f', decimal.mark=',')
+seguro <- function(expr) tryCatch(expr, error=function(e) structure(list(mensaje=conditionMessage(e)), class='fallo'))
+ok <- function(x) !inherits(x,'fallo')
+```
+
+## 1.2. Preparación y control de calidad
+
+```{r sar-base}
+raiz <- if(dir.exists('Datos/Shapes')) '.' else if(dir.exists('Entrega2/Datos/Shapes')) 'Entrega2' else stop('Ubicar el Rmd junto a Datos/Shapes')
+cob <- st_read(file.path(raiz,'Datos','Shapes','CoberturasDRMI.shp'), quiet=TRUE) |> st_transform(32618) |> st_make_valid()
+stopifnot(all(c('COB_CORI','ZONIF_ACTU','ZON_Detall') %in% names(cob)))
+norm <- function(x) tolower(trimws(iconv(as.character(x), to='ASCII//TRANSLIT')))
+n0 <- nrow(cob)
+cob <- cob[is.na(cob$COB_CORI) | norm(cob$COB_CORI)!='mares y oceanos',]
+cob <- st_collection_extract(cob,'POLYGON',warn=FALSE)
+cob <- cob[!st_is_empty(cob) & as.numeric(st_area(cob))>0,]
+naturales <- c('Bosque de mangle','Bosque denso alto de tierra firme','Bosque fragmentado','Bosque fragmentado con vegetación secundaria','Arbustal abierto','Vegetación secundaria alta','Aguas continentales','Lagunas costeras','Ríos','Zonas pantanosas','Vegetación acuática sobre cuerpos de agua','Pastos marinos','Herbazal','Herbazal arenoso abierto','Herbazal denso inundable','Herbazal denso inundable arbolado','Salitral','Playas')
+cob$natural <- as.integer(norm(cob$COB_CORI) %in% norm(naturales))
+z <- norm(cob$ZONIF_ACTU); d <- norm(cob$ZON_Detall)
+cob$zona <- case_when(d=='uso sostenible del bosque de mangle' ~ 'Preservacion', z=='preservacion' ~ 'Preservacion', z=='recuperacion' ~ 'Restauracion', z %in% c('proteccion','produccion tipo a','produccion tipo b') ~ 'Uso sostenible', TRUE ~ NA_character_)
+territorio <- st_union(st_geometry(cob))
+origen <- floor(st_bbox(territorio)[c('xmin','ymin')]/1000)*1000
+malla <- st_make_grid(territorio,cellsize=1000,offset=origen)
+# Orden x, luego y, como en el notebook Python.
+xy <- st_coordinates(st_centroid(malla)); malla <- malla[order(xy[,1],xy[,2])]
+grid <- st_sf(geometry=malla)
+grid <- suppressWarnings(st_intersection(grid,territorio))
+grid <- grid[as.numeric(st_area(grid))>0,]
+grid$ID_CELDA <- seq_len(nrow(grid)); grid$area_ha <- as.numeric(st_area(grid))/10000
+inter <- suppressWarnings(st_intersection(grid['ID_CELDA'],cob[c('natural','zona')]))
+inter$a <- as.numeric(st_area(inter))/10000
+ag <- st_drop_geometry(inter) |> group_by(ID_CELDA) |> summarise(natural_ha=sum(a[natural==1]), P=sum(a[zona %in% 'Preservacion']), R=sum(a[zona %in% 'Restauracion']), U=sum(a[zona %in% 'Uso sostenible']), cubierta=sum(a), .groups='drop')
+grid <- left_join(grid,ag,by='ID_CELDA')
+grid <- grid |> mutate(PROP_NATURAL=pmin(1,pmax(0,natural_ha/area_ha)), PROP_PRESERVACION=P/area_ha, PROP_RESTAURACION=R/area_ha, PROP_USO_SOSTENIBLE=U/area_ha, SUMA_ZON=(P+R+U)/area_ha)
+valida <- with(grid,is.finite(SUMA_ZON) & abs(SUMA_ZON-1)<=0.00101 & abs(cubierta/area_ha-1)<=0.00101)
+base <- grid[valida,]; stopifnot(nrow(base)>10, !anyDuplicated(base$ID_CELDA))
+datos <- st_drop_geometry(base); rownames(datos) <- as.character(datos$ID_CELDA)
+tabla(data.frame(Indicador=c('Polígonos originales','Polígonos preparados','Celdas iniciales','Celdas excluidas','Celdas analizadas','Superficie analizada (ha)'),Valor=c(n0,nrow(cob),nrow(grid),sum(!valida),nrow(base),sum(base$area_ha))))
+```
+
+La clasificación reproduce la lista de coberturas naturales del notebook, incluyendo humedales, aguas continentales, pastos marinos y playas; no equivale exclusivamente a bosque. La categoría de mangle de uso sostenible se reclasifica analíticamente como preservación, tal como en Colab. No se modifica la zonificación legal. Se excluyen celdas con cobertura o zonificación incompleta, sin imputar proporciones. Se usa la unión de coberturas como dominio, igual que en Python, sin un segundo recorte RUNAP.
+
+```{r sar-mapas, fig.height=6}
+ggplot(cob)+geom_sf(aes(fill=zona),colour=NA)+scale_fill_manual(values=col_z,na.value='grey85',name='Zonificación')+labs(title='Distribución espacial de la zonificación ambiental')
+ggplot(base)+geom_sf(aes(fill=PROP_NATURAL),colour='grey70',linewidth=.12)+scale_fill_viridis_c(limits=c(0,1),labels=scales::label_percent(),name='Cobertura natural')+labs(title='Proporción de coberturas naturales por celda')
+```
+
+```{r sar-descriptivo}
+y <- datos$PROP_NATURAL
+resumen <- data.frame(Media=mean(y),DE=sd(y),Mediana=median(y),Sin_natural=sum(y<1e-8),Totalmente_natural=sum(y>1-1e-8),Area_ponderada=sum(datos$natural_ha)/sum(datos$area_ha))
+tabla(resumen)
+ggplot(datos,aes(PROP_NATURAL))+geom_histogram(bins=20,fill='#3978A8',colour='white')+scale_x_continuous(labels=scales::label_percent())+labs(title='Distribución de la variable respuesta',x='Proporción natural',y='Celdas')
+```
+
+La celda promedio presenta `r fmt(100*mean(y),1)` % de cobertura natural, mientras que el porcentaje ponderado por superficie es `r fmt(100*resumen$Area_ponderada,1)` %. La diferencia entre ambos indicadores refleja el peso de las celdas de borde. El `r fmt(100*mean(y<1e-8 | y>1-1e-8),1)` % de las celdas se encuentra en los extremos. Por ello, los modelos gaussianos se interpretan como aproximaciones a una proporción, no como modelos probabilísticos binomiales; se conservarán las predicciones fuera de rango para diagnosticar esta limitación.
+
+## 1.3. Matriz de vecindad y autocorrelación inicial
+
+Se utiliza Queen como especificación principal, siguiendo el notebook. Rook y KNN de cuatro vecinos permiten evaluar sensibilidad. Las matrices se estandarizan por filas; las islas se conservan con rezago cero. No se conectan artificialmente en Queen o Rook.
+
+```{r sar-vecindad}
+ids <- as.character(base$ID_CELDA)
+coords <- st_coordinates(st_centroid(st_geometry(base)))
+nb <- list(Queen=poly2nb(base,queen=TRUE,row.names=ids),Rook=poly2nb(base,queen=FALSE,row.names=ids),KNN4=knn2nb(knearneigh(coords,k=4),row.names=ids,sym=FALSE))
+lws <- lapply(nb,nb2listw,style='W',zero.policy=TRUE)
+lw <- lws$Queen
+stopifnot(identical(attr(lw$neighbours,'region.id'),rownames(datos)))
+tabla(bind_rows(lapply(names(nb),function(n) data.frame(Matriz=n,Vecinos_medios=mean(card(nb[[n]])),Islas=sum(card(nb[[n]])==0),Componentes=n.comp.nb(nb[[n]])$nc))))
+base$componente <- factor(n.comp.nb(nb$Queen)$comp.id)
+ggplot(base)+geom_sf(aes(fill=componente),colour='grey75',linewidth=.12)+labs(title='Componentes conectados de la matriz Queen',fill='Componente')
+moran <- function(v,w=lw){m <- moran.mc(as.numeric(v),w,nsim=999,alternative='two.sided',zero.policy=TRUE); c(I=unname(m$statistic),p=m$p.value)}
+mi <- moran(y)
+z_y <- as.numeric(scale(y)); disp <- data.frame(z=z_y,wz=lag.listw(lw,z_y,zero.policy=TRUE))
+ggplot(disp,aes(z,wz))+geom_hline(yintercept=0,colour='grey60')+geom_vline(xintercept=0,colour='grey60')+geom_point(alpha=.55,colour='#3978A8')+geom_smooth(method='lm',se=FALSE,colour='#B76D50')+labs(title='Diagrama de Moran de la cobertura natural',subtitle=paste('I =',fmt(mi[1]),' | p =',fp(mi[2])),x='Cobertura natural estandarizada',y='Rezago espacial')
+```
+
+El índice de Moran de la respuesta es `r fmt(mi[1])` (p: `r fp(mi[2])`). `r if(mi[2]<.05) 'Existe evidencia de asociación espacial entre las proporciones de cobertura natural de las celdas.' else 'No se detecta asociación espacial global al nivel del 5 %.'` Este resultado no identifica por sí solo el mecanismo de dependencia; para ello se evalúan los residuos del modelo de referencia.
+
+## 1.4. Modelo OLS y diagnóstico de dependencia
+
+Se estandarizan los dos predictores como en Colab (desviación poblacional). Uso sostenible se omite porque las tres proporciones suman aproximadamente uno. Un incremento en preservación manteniendo restauración constante representa una sustitución de uso sostenible.
+
+```{r sar-ols}
+vars <- c('PROP_PRESERVACION','PROP_RESTAURACION')
+medias <- sapply(datos[vars],mean); desv <- sapply(datos[vars],function(v) sqrt(mean((v-mean(v))^2)))
+stopifnot(all(desv>0))
+datos[vars] <- as.data.frame(sweep(sweep(as.matrix(datos[vars]),2,medias,'-'),2,desv,'/'))
+f <- reformulate(vars,response='PROP_NATURAL')
+ols <- lm(f,data=datos,na.action=na.fail)
+tabla(data.frame(Variable=rownames(coef(summary(ols))),coef(summary(ols)),check.names=FALSE))
+mi_ols <- moran(residuals(ols)); bp <- lmtest::bptest(ols)
+rs <- if(exists('lm.RStests',asNamespace('spdep'))) spdep::lm.RStests(ols,lw,test='all',zero.policy=TRUE) else spdep::lm.LMtests(ols,lw,test='all',zero.policy=TRUE)
+rs_tab <- bind_rows(lapply(names(rs),function(n) data.frame(Prueba=n,Estadistico=unname(rs[[n]]$statistic),p=rs[[n]]$p.value)))
+tabla(rs_tab,'Pruebas de dependencia espacial (RS/LM)')
+```
+
+OLS explica `r fmt(100*summary(ols)$r.squared,1)` % de la variación de la respuesta. Moran residual = `r fmt(mi_ols[1])` (p: `r fp(mi_ols[2])`); Breusch–Pagan p: `r fp(bp$p.value)`.
+
+Las pruebas RSerr/LMerr y RSlag/LMlag evalúan dependencia en errores y respuesta, respectivamente. Sus versiones ajustadas (adjRSerr, adjRSlag o RLMerr, RLMlag) controlan la alternativa competidora. `r paste('Pruebas significativas al 5 %:',if(any(rs_tab$p<.05)) paste(rs_tab$Prueba[rs_tab$p<.05],collapse=', ') else 'ninguna')`. Son orientativas, especialmente si hay heterocedasticidad; no sustituyen la comparación de modelos.
+
+## 1.5. Ajuste de la familia SAR
+
+| Modelo | Especificación |
+|:--|:--|
+| OLS | $y=X\beta+\epsilon$ |
+| SLX | $y=X\beta+WX\theta+\epsilon$ |
+| SEM | $y=X\beta+u$, $u=\lambda Wu+\epsilon$ |
+| SAR-Lag | $y=\rho Wy+X\beta+\epsilon$ |
+| SDM | $y=\rho Wy+X\beta+WX\theta+\epsilon$ |
+| SDEM | $y=X\beta+WX\theta+u$, $u=\lambda Wu+\epsilon$ |
+| SAC | $y=\rho Wy+X\beta+u$, $u=\lambda Wu+\epsilon$ |
+| GNS | $y=\rho Wy+X\beta+WX\theta+u$, $u=\lambda Wu+\epsilon$ |
+
+Se utiliza máxima verosimilitud para los modelos autorregresivos y mínimos cuadrados gaussianos para OLS y SLX. Esto permite comparar AIC sobre una misma respuesta y muestra. Los resultados no tienen por qué coincidir con los estimadores de momentos de Python.
+
+```{r sar-ajustes}
+ajustar <- function(w) list(OLS=ols,SLX=seguro(lmSLX(f,data=datos,listw=w,zero.policy=TRUE)),SEM=seguro(errorsarlm(f,data=datos,listw=w,zero.policy=TRUE,method='eigen')), 'SAR-Lag'=seguro(lagsarlm(f,data=datos,listw=w,zero.policy=TRUE,method='eigen')),SDM=seguro(lagsarlm(f,data=datos,listw=w,Durbin=TRUE,zero.policy=TRUE,method='eigen')),SDEM=seguro(errorsarlm(f,data=datos,listw=w,Durbin=TRUE,zero.policy=TRUE,method='eigen')),SAC=seguro(sacsarlm(f,data=datos,listw=w,type='sac',zero.policy=TRUE,method='eigen')),GNS=seguro(sacsarlm(f,data=datos,listw=w,type='sacmixed',zero.policy=TRUE,method='eigen')))
+modelos0 <- ajustar(lw)
+fallidos <- names(modelos0)[!vapply(modelos0,ok,logical(1))]
+if(length(fallidos)) tabla(data.frame(Modelo=fallidos,Error=sapply(modelos0[fallidos],function(m)m$mensaje)))
+modelos <- modelos0[vapply(modelos0,ok,logical(1))]
+coef_tab <- bind_rows(lapply(names(modelos),function(n){m <- modelos[[n]]; a <- if(inherits(m,'Sarlm')) summary(m)$Coef else coef(summary(m)); data.frame(Modelo=n,Variable=rownames(a),Beta=a[,1],EE=a[,2],p=a[,4])}))
+tabla(coef_tab)
+param <- bind_rows(lapply(names(modelos),function(n){m <- modelos[[n]]; bind_rows(lapply(c('rho','lambda'),function(k){if(is.null(m[[k]])) return(NULL); ee <- m[[paste0(k,'.se')]]; if(length(ee)!=1) ee <- NA_real_; data.frame(Modelo=n,Parametro=k,Estimacion=m[[k]],EE=ee,p=2*pnorm(-abs(m[[k]]/ee)))}))}))
+if(nrow(param)) tabla(param,'Parámetros de dependencia espacial')
+```
+
+```{r sar-coef-fig, fig.height=5}
+cc <- coef_tab |> filter(Variable %in% vars) |> mutate(Variable=recode(Variable,PROP_PRESERVACION='Preservación',PROP_RESTAURACION='Restauración'))
+ggplot(cc,aes(Beta,Modelo,colour=Modelo))+geom_vline(xintercept=0,linetype=2)+geom_segment(aes(x=Beta-1.96*EE,xend=Beta+1.96*EE,yend=Modelo),linewidth=.65)+geom_point(size=2.5)+facet_wrap(~Variable)+scale_colour_manual(values=col_m)+guides(colour='none')+labs(title='Asociaciones de los predictores: coeficientes globales',subtitle='Intervalos normales aproximados del 95 %; no equivalen a impactos en SAR-Lag',x='Coeficiente por desviación estándar',y=NULL)
+if(nrow(param)) ggplot(param,aes(Estimacion,Modelo,colour=Modelo))+geom_vline(xintercept=0,linetype=2)+geom_segment(aes(x=Estimacion-1.96*EE,xend=Estimacion+1.96*EE,yend=Modelo))+geom_point(size=3)+facet_wrap(~Parametro,labeller=as_labeller(c(rho='ρ: respuesta',lambda='λ: error')))+scale_colour_manual(values=col_m)+guides(colour='none')+labs(title='Magnitud de la dependencia espacial',x='Parámetro estimado',y=NULL)
+```
+
+```{r sar-interpretar-param, results='asis'}
+for(n in names(modelos)){
+ a <- coef_tab[coef_tab$Modelo==n & coef_tab$Variable %in% vars,]
+ cat('\n\n**',n,'.** ',sep='')
+ for(i in seq_len(nrow(a))) cat(if(a$Variable[i]==vars[1]) 'Preservación' else 'Restauración', ': β = ',fmt(a$Beta[i]),' (p: ',fp(a$p[i]),'); ',sep='')
+ if(nrow(param)){ b <- param[param$Modelo==n,]; for(i in seq_len(nrow(b))) cat(if(b$Parametro[i]=='rho') 'ρ' else 'λ',' = ',fmt(b$Estimacion[i]),' (p: ',fp(b$p[i]),'). ',sep='') }
+ cat(switch(n,OLS='Referencia sin dependencia explícita.',SLX='Los términos WX evalúan asociación con la zonificación vecina.',SEM='Lambda representa dependencia de factores residuales, no propagación de la respuesta.',`SAR-Lag`='Rho representa interacción simultánea entre respuestas vecinas; beta no es el impacto marginal completo.',SDM='Combina interacción de respuestas y contexto de zonificación vecina.',SDEM='Combina contexto vecino y dependencia residual.',SAC='Separa interacción de respuestas y dependencia residual.',GNS='La especificación más compleja puede presentar identificación débil entre componentes.'))
+}
+```
+
+## 1.6. Comparación integral y diagnóstico residual
+
+Para SEM, SDEM, SAC y GNS se diagnostican las innovaciones filtradas, no el error espacial bruto. En Colab se utilizó el error bruto del SEM, que por construcción puede conservar autocorrelación. Se muestran ambos para distinguirlos. Las predicciones se calculan en forma reducida, sin utilizar la respuesta observada de los vecinos como predictor; son ajustes internos, no validación externa.
+
+```{r sar-comparacion}
+W <- listw2mat(lw); N <- nrow(datos); Id <- diag(N)
+extraer <- function(m,n,w=lw){
+ ww <- listw2mat(w); b <- if(inherits(m,'Sarlm')) m$coefficients else coef(m)
+ rho <- if(is.null(m$rho)) 0 else m$rho; lam <- if(is.null(m$lambda)) 0 else m$lambda
+ mu <- rep(unname(b['(Intercept)']),N)
+ for(v in vars){mu <- mu+b[v]*datos[[v]]; lagname <- paste0('lag.',v); if(lagname %in% names(b)) mu <- mu+b[lagname]*as.numeric(ww%*%datos[[v]])}
+ pred <- as.numeric(solve(Id-rho*ww,mu)); bruto <- as.numeric(y-rho*ww%*%y-mu); innov <- as.numeric(bruto-lam*ww%*%bruto)
+ stopifnot(length(pred)==N,length(innov)==N,all(is.finite(pred)),all(is.finite(innov)))
+ list(pred=pred,bruto=bruto,innov=innov)
+}
+resultados <- lapply(names(modelos),function(n) extraer(modelos[[n]],n)); names(resultados)<-names(modelos)
+comp <- bind_rows(lapply(names(modelos),function(n){m<-modelos[[n]]; r<-resultados[[n]]; ll<-as.numeric(logLik(m)); mi<-moran(r$innov); mb<-moran(r$bruto); data.frame(Modelo=n,AIC=AIC(m),BIC=BIC(m),LogLik=ll,R2_SSE=1-sum((y-r$pred)^2)/sum((y-mean(y))^2),R2_cor=cor(y,r$pred)^2,RMSE=sqrt(mean((y-r$pred)^2)),Moran_bruto=mb[1],Moran_innov=mi[1],p=mi[2],Fuera_rango=sum(r$pred<0|r$pred>1))}))
+
+comp <- comp |> arrange(AIC) |> mutate(Delta_AIC=AIC-min(AIC))
+tabla(comp)
+```
+
+```{r sar-comparacion-fig, fig.height=7}
+long <- comp |> select(Modelo,Delta_AIC,R2_SSE,RMSE,Moran_innov) |> pivot_longer(-Modelo,names_to='Indicador',values_to='Valor')
+ggplot(long,aes(Valor,reorder(Modelo,-match(Modelo,comp$Modelo)),fill=Modelo))+geom_col(width=.65)+facet_wrap(~Indicador,scales='free_x',labeller=as_labeller(c(Delta_AIC='Δ AIC (menor es mejor)',R2_SSE='R² por sumas de cuadrados',RMSE='RMSE (menor es mejor)',Moran_innov='Moran de innovaciones')))+scale_fill_manual(values=col_m)+guides(fill='none')+labs(title='Comparación del desempeño de los modelos',x=NULL,y=NULL)
+```
+
+El menor AIC corresponde a **`r comp$Modelo[1]`**, con AIC = `r fmt(comp$AIC[1],2)`. `r paste('Modelos con ΔAIC ≤ 2:',paste(comp$Modelo[comp$Delta_AIC<=2],collapse=', '))`. El AIC evalúa ajuste penalizado por complejidad, mientras que RMSE y correlación² describen el ajuste interno en la escala de la respuesta. Se retira el pseudo-R² de Nagelkerke: su normalización no garantiza valores entre cero y uno para verosimilitudes de densidades gaussianas (la ejecución anterior produjo valores mayores que uno). No se recortan esos valores artificialmente. Se reporta R² basado en sumas de cuadrados (R2_SSE), que puede ser negativo si el ajuste es peor que la media, y la correlación² como indicador distinto. Ninguno mide desempeño fuera de muestra.
+
+`r paste('Modelos sin evidencia de autocorrelación residual al 5 %:',if(any(comp$p>=.05)) paste(comp$Modelo[comp$p>=.05],collapse=', ') else 'ninguno')`. La ausencia de significancia no demuestra independencia. Los p de Moran por permutación sobre residuos ajustados son diagnósticos aproximados.
+
+```{r sar-predicciones, fig.height=8}
+pred <- bind_rows(lapply(names(resultados),function(n) data.frame(Modelo=n,Observado=y,Estimado=resultados[[n]]$pred)))
+ggplot(pred,aes(Observado,Estimado))+geom_abline(slope=1,intercept=0,linetype=2,colour='#B76D50')+geom_point(alpha=.45,size=1.2,colour='#3978A8')+facet_wrap(~Modelo,ncol=3)+coord_equal()+labs(title='Cobertura natural observada y estimada',subtitle='Sin recortar valores fuera del intervalo 0–1',x='Proporción observada',y='Proporción estimada')
+```
+
+```{r sar-residuos-mapa, fig.height=7}
+seleccion <- unique(c('OLS',comp$Modelo[1],intersect(c('SAR-Lag','SEM'),names(modelos))))
+mapas <- do.call(rbind,lapply(seleccion,function(n){b<-base['ID_CELDA']; b$Modelo<-n; b$Residuo<-resultados[[n]]$innov; b}))
+lim <- max(abs(mapas$Residuo))
+ggplot(mapas)+geom_sf(aes(fill=Residuo),colour=NA)+facet_wrap(~Modelo)+scale_fill_gradient2(low='#3978A8',mid='white',high='#B84C4C',midpoint=0,limits=c(-lim,lim))+labs(title='Distribución espacial de las innovaciones',subtitle='Escala común: azul negativo, rojo positivo')
+```
+
+Los mapas permiten localizar agrupaciones de errores que persisten después de incorporar la dependencia. En modelos con error espacial se representan innovaciones filtradas, no diferencias observadas menos predichas. Las predicciones fuera de rango se contabilizan en la tabla; no se ocultan.
+
+## 1.7. Pruebas de razón de verosimilitud
+
+```{r sar-lr}
+pares <- list(c('OLS','SAR-Lag'),c('OLS','SEM'),c('OLS','SLX'),c('SAR-Lag','SDM'),c('SEM','SDEM'),c('SAR-Lag','SAC'),c('SEM','SAC'),c('SDM','GNS'),c('SAC','GNS'))
+lrt <- bind_rows(lapply(pares,function(p){if(!all(p %in% names(modelos))) return(NULL); a<-logLik(modelos[[p[1]]]); b<-logLik(modelos[[p[2]]]); df<-attr(b,'df')-attr(a,'df'); lr<-2*as.numeric(b-a); data.frame(Restringido=p[1],Ampliado=p[2],LR=lr,gl=df,p=if(df>0 && lr>=-1e-6) pchisq(max(0,lr),df,lower.tail=FALSE) else NA_real_)}))
+if(nrow(lrt)) tabla(lrt)
+```
+
+Se contrastan únicamente especificaciones anidadas. Un p pequeño indica mejora de verosimilitud al incorporar el componente adicional, bajo las condiciones regulares del contraste. Un LR negativo relevante o no disponible exige revisar optimización; GNS y SAC pueden presentar identificación débil. No se utiliza LR para comparar SEM contra SAR-Lag directamente.
+
+## 1.8. Impactos directos, indirectos y totales
+
+En SAR-Lag y SDM, el efecto marginal incorpora la retroalimentación espacial. Para un predictor $k$, la matriz de impactos es $(I-\rho W)^{-1}(\beta_k I+\theta_k W)$. El promedio de la diagonal es el impacto directo; el promedio de las sumas por fila es el total y su diferencia es el indirecto. Se expresan por incremento de 10 puntos porcentuales de zonificación, sustituyendo uso sostenible, dentro del dominio factible.
+
+```{r sar-impactos}
+impactos <- bind_rows(lapply(intersect(c('OLS','SLX','SEM','SAR-Lag','SDM','SDEM','SAC','GNS'),names(modelos)),function(n){m<-modelos[[n]]; b<-if(inherits(m,'Sarlm')) m$coefficients else coef(m); rho<-if(is.null(m$rho)) 0 else m$rho; S<-solve(Id-rho*W); bind_rows(lapply(vars,function(v){theta<-if(paste0('lag.',v) %in% names(b)) b[paste0('lag.',v)] else 0; M<-S%*%(b[v]*Id+theta*W)*(.1/desv[v])*100; di<-mean(diag(M)); to<-mean(rowSums(M)); data.frame(Modelo=n,Variable=if(v==vars[1]) 'Preservación' else 'Restauración',Directo=di,Indirecto=to-di,Total=to,Fraccion_derrame=if(abs(to)>1e-8) (to-di)/to else NA_real_)}))}))
+tabla(impactos,'Impactos medios en puntos porcentuales de cobertura natural')
+```
+
+```{r sar-impactos-fig, fig.height=6}
+imp_long <- impactos |> select(-Fraccion_derrame) |> pivot_longer(c(Directo,Indirecto,Total),names_to='Impacto',values_to='Valor')
+ggplot(imp_long,aes(Valor,Modelo,fill=Impacto))+geom_vline(xintercept=0,linetype=2)+geom_col(position='dodge',width=.75)+facet_wrap(~Variable)+scale_fill_manual(values=c(Directo='#3978A8',Indirecto='#E5B94E',Total='#238443'))+labs(title='Descomposición de los impactos espaciales',x='Cambio medio en cobertura natural (puntos porcentuales)',y=NULL)
+```
+
+```{r sar-impactos-incertidumbre, results='asis'}
+for(n in intersect(c('SAR-Lag','SDM'),names(modelos))){
+ cat('\n\n### Incertidumbre de impactos: ',n,'\n\n',sep='')
+ imp <- seguro(spatialreg::impacts(modelos[[n]],listw=lw,R=999,zero.policy=TRUE))
+ if(ok(imp)){ s <- seguro(summary(imp,zstats=TRUE,short=TRUE)); if(ok(s)) {cat('Impactos por una desviación estándar del predictor, en unidades de proporción.\n\n```\n'); print(s); cat('\n```\n')} else cat(s$mensaje) } else cat('No se pudo estimar la incertidumbre: ',imp$mensaje)
+}
+```
+
+### 1.8.1. Incertidumbre de los impactos del SDEM y SEM
+
+Los intervalos de Wald emplean la covarianza conjunta de los coeficientes, incluyendo la covarianza entre el término propio y el rezagado. En estas especificaciones no hay retroalimentación de la respuesta. Se conserva la escala de diez puntos porcentuales de zonificación.
+
+```{r sar-impactos-ic, echo=FALSE}
+ic <- bind_rows(lapply(intersect(c('SEM','SDEM'),names(modelos)),function(n){
+ m <- modelos[[n]]; b <- m$coefficients; V <- seguro(vcov(m))
+ if(!ok(V) || !all(names(b) %in% rownames(V))) return(NULL)
+ V <- V[names(b),names(b),drop=FALSE]
+ bind_rows(lapply(vars,function(v){
+  d <- setNames(rep(0,length(b)),names(b)); d[v] <- 10/desv[v]
+  j <- d*0; lagv <- paste0('lag.',v)
+  if(lagv %in% names(b)) j[lagv] <- 10/desv[v]*mean(rowSums(W))
+  bind_rows(lapply(list(Directo=d,Indirecto=j,Total=d+j),function(a){
+   est <- sum(a*b); se <- sqrt(max(0,as.numeric(t(a)%*%V%*%a)))
+   data.frame(Estimacion=est,Inferior=est-1.96*se,Superior=est+1.96*se,p=if(se>0) 2*pnorm(-abs(est/se)) else NA_real_)
+  }),.id='Impacto') |> mutate(Modelo=n,Variable=if(v==vars[1]) 'Preservación' else 'Restauración')
+ }))
+}))
+if(nrow(ic)) {
+ tabla(ic,'Intervalos aproximados del 95 % de los impactos')
+ ggplot(ic,aes(Estimacion,Impacto,colour=Modelo))+geom_vline(xintercept=0,linetype=2)+geom_pointrange(aes(xmin=Inferior,xmax=Superior),position=position_dodge(width=.45),orientation='y')+facet_wrap(~Variable)+labs(title='Incertidumbre de los impactos espaciales',x='Puntos porcentuales de cobertura natural',y=NULL)
+} else cat('No fue posible recuperar la matriz de covarianza; no se infiere significancia de los impactos.')
+```
+
+```{r sar-impactos-texto, results='asis'}
+for(n in intersect(c('SAR-Lag','SDM',comp$Modelo[1]),names(modelos)) |> unique()){
+ a<-impactos[impactos$Modelo==n,]; cat('\n\n**',n,'.** ',sep=''); for(i in seq_len(nrow(a))) cat(a$Variable[i],': impacto directo ',fmt(a$Directo[i]),', indirecto ',fmt(a$Indirecto[i]),' y total ',fmt(a$Total[i]),' puntos porcentuales. ',sep='')
+}
+```
+
+Un impacto indirecto distinto de cero en la estimación puntual no implica significancia estadística. La fracción indirecto/total puede ser negativa o superior a uno cuando los componentes tienen signos opuestos; no debe interpretarse entonces como porcentaje de contribución convencional. Los impactos son asociaciones modeladas, no cambios causales de cobertura.
+
+## 1.9. Sensibilidad a la matriz de pesos
+
+```{r sar-sensibilidad}
+sens <- bind_rows(lapply(names(lws),function(n){
+ w <- lws[[n]]
+ bind_rows(lapply(c('SEM','SDEM'),function(tipo){
+  m <- if(n=='Queen') modelos0[[tipo]] else seguro(errorsarlm(f,data=datos,listw=w,Durbin=(tipo=='SDEM'),zero.policy=TRUE,method='eigen'))
+  if(!ok(m)) return(data.frame(Modelo=tipo,Matriz=n,Lambda=NA_real_,AIC=NA_real_,BIC=NA_real_,Moran=NA_real_,p=NA_real_,Estado=m$mensaje))
+  r <- extraer(m,tipo,w); mi <- moran(r$innov,w)
+  data.frame(Modelo=tipo,Matriz=n,Lambda=m$lambda,AIC=AIC(m),BIC=BIC(m),Moran=mi[1],p=mi[2],Estado='Ajustado')
+ }))
+}))
+tabla(sens)
+ggplot(sens,aes(Matriz,Lambda,fill=Matriz))+geom_col(width=.55)+facet_wrap(~Modelo)+guides(fill='none')+labs(title='Sensibilidad de λ a la definición de vecindad',x=NULL,y='λ estimado')
+ggplot(sens,aes(Matriz,AIC,colour=Modelo,group=Modelo))+geom_point(size=3)+geom_line()+labs(title='Sensibilidad del AIC a la matriz espacial',x=NULL,y='AIC')
+```
+
+```{r sar-sens-texto, results='asis'}
+for(tipo in unique(sens$Modelo)) {
+ a <- subset(sens,Modelo==tipo & is.finite(AIC))
+ if(nrow(a)) cat('Para **',tipo,'**, el menor AIC corresponde a ',a$Matriz[which.min(a$AIC)],'. La amplitud de λ es ',fmt(diff(range(a$Lambda))),'.\n\n',sep='')
+}
+```
+
+Queen y Rook representan contigüidad; KNN4 puede conectar celdas separadas por agua o discontinuidades. Un mejor AIC no garantiza que esa conexión sea ecológicamente apropiada. Se conserva Queen como referencia para continuidad con el notebook.
+
+## 1.10. Síntesis y conclusiones
+
+```{r sar-conclusiones, results='asis'}
+best<-comp[1,]; o<-comp[comp$Modelo=='OLS',]; cat('**Dependencia espacial.** La cobertura natural presenta Moran I = ',fmt(mi[1]),' y el modelo OLS presenta Moran residual = ',fmt(mi_ols[1]),'. ',if(mi_ols[2]<.05) 'La zonificación por sí sola no elimina la estructura espacial residual.' else 'No se detecta dependencia residual global en OLS al 5 %.','\n\n',sep='')
+cat('**Comparación de modelos.** ',best$Modelo,' obtiene el menor AIC (',fmt(best$AIC,2),'), con una diferencia de ',fmt(o$AIC-best$AIC,2),' unidades frente a OLS. Su correlación² entre observados y ajustados es ',fmt(best$R2_cor),', frente a ',fmt(o$R2_cor),' en OLS. ',if(best$p<.05) 'Todavía presenta autocorrelación significativa en las innovaciones.' else 'No se detecta autocorrelación global significativa en las innovaciones.','\n\n',sep='')
+cat('**Asociación con la zonificación.** En OLS, el R² de ',fmt(summary(ols)$r.squared),' resume la asociación global de las dos proporciones de zonificación con la respuesta. La mejora de los modelos espaciales no debe atribuirse exclusivamente a la zonificación, pues también incorporan estructura espacial. Los impactos de la sección anterior distinguen la asociación propia de cada celda de la asociación transmitida por la red de vecindad.\n\n',sep='')
+cat('**Selección.** ',if(best$p<.05) 'El modelo de menor AIC no resuelve completamente la dependencia; se deben considerar los modelos con mejor diagnóstico residual y reconocer las limitaciones.' else 'El modelo de menor AIC es un candidato preferente, sujeto a revisar parámetros, incertidumbre, predicciones y parsimonia.',' ',best$Fuera_rango,' de sus predicciones están fuera de [0,1].\n\n',sep='')
+```
+
+La zonificación y la cobertura se derivan de una misma capa cartográfica; su asociación puede reflejar criterios utilizados para delimitar las zonas. La cuadrícula introduce efectos de escala y las celdas parciales tienen distinta superficie efectiva. No se evalúa causalidad ni capacidad predictiva fuera de muestra. Los modelos gaussianos y sus pruebas requieren cautela por la respuesta acotada, heterocedasticidad y posibles problemas de identificación de los modelos complejos.
+
+### 1.10.1. Discusión integrada y selección final
+
+```{r sar-discusion-final, echo=FALSE, results='asis'}
+cat('Con Queen, el menor BIC corresponde a **',comp$Modelo[which.min(comp$BIC)],'**. Los modelos con ΔAIC ≤ 2 son ',paste(comp$Modelo[comp$Delta_AIC<=2],collapse=', '),'. La selección por AIC no implica superioridad concluyente frente a estos candidatos.\n\n',sep='')
+if(all(c('SEM','SDEM') %in% comp$Modelo)) {
+ a <- subset(comp,Modelo=='SEM'); b <- subset(comp,Modelo=='SDEM')
+ cat('La diferencia AIC SEM − SDEM es ',fmt(a$AIC-b$AIC,2),'. Se considera SDEM como candidato principal con Queen si conserva el menor AIC y un diagnóstico favorable; SEM es una alternativa más parsimoniosa. La sensibilidad a otras matrices puede modificar esta preferencia.\n\n',sep='')
+}
+if(nrow(param)) {
+ a <- subset(param,Parametro=='lambda'); b <- subset(param,Parametro=='rho' & Modelo %in% c('SAC','GNS'))
+ if(nrow(a)) cat('Los parámetros λ estimados abarcan ',fmt(min(a$Estimacion)),' a ',fmt(max(a$Estimacion)),'. La fuerte dependencia de los errores es compatible con factores espaciales omitidos, como inundabilidad, salinidad, geomorfología o accesibilidad; no demuestra su influencia individual.\n\n',sep='')
+ if(nrow(b)) cat('En los modelos que incluyen ambos mecanismos, los valores p de ρ son ',paste(paste(b$Modelo,fp(b$p)),collapse='; '),'. Esto debe interpretarse junto con la posible identificación débil y los contrastes LR, no como prueba de ausencia de interacción espacial.\n\n',sep='')
+}
+```
+
+### 1.10.2. Relación con el análisis GWR de pérdida arbórea
+
+```{r sar-integracion-gwr, echo=FALSE, fig.height=4}
+# Valores de referencia del HTML GWR previamente revisado; no se reajusta GWR aquí.
+integra <- data.frame(Respuesta=c('Coberturas naturales','Pérdida 2004–2009','Pérdida 2010–2015','Cambio de pérdida'),R2=c(summary(ols)$r.squared,.028,.025,.019))
+ggplot(integra,aes(R2,reorder(Respuesta,R2)))+geom_col(fill='#3978A8',width=.6)+geom_text(aes(label=scales::percent(R2,accuracy=.1)),hjust=-.1)+scale_x_continuous(labels=scales::label_percent(),limits=c(0,1))+labs(title='Asociación global con la zonificación ambiental',subtitle='R² OLS: respuestas diferentes; comparación descriptiva',x='R²',y=NULL)
+```
+
+La zonificación presenta una asociación mucho mayor con la distribución de las coberturas naturales que con la pérdida arbórea registrada en los dos periodos del ejercicio GWR. En aquel análisis, los modelos locales y multiescala alcanzaron aproximadamente 23 % de ajuste como máximo. La zonificación puede reflejar el estado de conservación empleado para delimitar las categorías, sin ser un predictor suficiente de la dinámica de pérdida. No se demuestra causalidad ni se descarta que la zonificación influya en dicha dinámica. Los valores GWR son referencias de la ejecución previa y deben actualizarse si cambia ese análisis.
+
+
+```{r sar-versiones}
+ sessionInfo()
+```

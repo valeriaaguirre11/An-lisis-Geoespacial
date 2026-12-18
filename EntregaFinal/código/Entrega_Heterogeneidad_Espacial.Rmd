@@ -1,0 +1,489 @@
+---
+title: "Heterogeneidad espacial de las coberturas naturales en el DRMI Bahía de Cispatá"
+subtitle: "Regímenes espaciales y modelos jerárquicos"
+author: "Análisis Geoespacial — Entrega final"
+date: " Diciembre de 2026"
+output:
+  html_notebook:
+    toc: true
+    toc_depth: 3
+    number_sections: false
+---
+
+<style>
+body, body *, pre, code, kbd, samp, .hljs, .MathJax { font-family: "Times New Roman", Times, serif !important; }
+</style>
+
+# Planteamiento
+
+**Pregunta de investigación.** ¿La relación entre la zonificación ambiental y la proporción de cobertura natural es homogénea en todo el DRMI Bahía de Cispatá o varía entre sus diferentes sectores geográficos?
+
+**Objetivo.** Evaluar si los interceptos y las pendientes de la regresión cambian entre sectores del DRMI, comparando modelos globales, regímenes espaciales y modelos jerárquicos.
+
+En el ejercicio CAR se incorporó la dependencia entre celdas vecinas. En este caso interesa saber si una misma proporción de preservación o restauración se relaciona de manera diferente con la cobertura natural según el sector. Se mantienen las celdas de 1 km y el uso sostenible como referencia. No se incorporan eventos de deforestación.
+
+Se utiliza una aproximación gaussiana para conservar la respuesta continua de los ejercicios anteriores. Como complemento se analiza la dominancia de cobertura natural mediante una respuesta binaria, para aplicar la regresión logística y la curva ROC del capítulo. Los dos ejercicios responden preguntas distintas y sus criterios de ajuste no se comparan entre sí.
+
+# 1. Preparación
+
+## 1.1. Librerías
+
+```{r paquetes, message=FALSE, warning=FALSE}
+cran <- c("sf", "dplyr", "tidyr", "ggplot2", "spdep", "lme4", "knitr", "patchwork", "lmtest", "sandwich", "pROC")
+faltan <- setdiff(cran, rownames(installed.packages()))
+if (length(faltan)) install.packages(faltan, repos="https://cloud.r-project.org")
+invisible(lapply(cran, library, character.only=TRUE))
+set.seed(2026)
+```
+
+Para la segunda implementación se utiliza **INLA**, que no se instala desde CRAN. La siguiente celda lo instala únicamente si hace falta.
+
+```{r instalar-inla, eval=FALSE}
+install.packages("INLA", repos=c(INLA="https://inla.r-inla-download.org/R/stable",
+                                CRAN="https://cloud.r-project.org"), dependencies=TRUE)
+```
+
+## 1.2. Rutas relativas y lectura
+
+```{r lectura}
+raiz <- if (dir.exists("Datos/Shapes")) "." else if (dir.exists("Entrega2/Datos/Shapes")) "Entrega2" else stop("Guarde el Rmd junto a Datos y use Session > Set Working Directory > To Source File Location.")
+shapes <- file.path(raiz, "Datos", "Shapes")
+archivo_cob <- file.path(shapes, "CoberturasDRMI.shp")
+archivo_lim <- file.path(shapes, "Limite", "runap_id_pnn_03100001.shp")
+stopifnot(file.exists(archivo_cob), file.exists(archivo_lim))
+cob <- st_read(archivo_cob, quiet=TRUE)
+limite <- st_read(archivo_lim, quiet=TRUE)
+cat("Polígonos de cobertura:", nrow(cob), "| Límite:", nrow(limite), "\n")
+print(names(cob))
+```
+
+Se proyectan ambas capas a **EPSG:32618**, en metros. Se corrigen geometrías inválidas sin alterar la tabla original y se excluyen los polígonos marinos de la superficie terrestre analizada.
+
+```{r limpieza}
+cob <- st_transform(st_make_valid(cob), 32618)
+limite <- st_transform(st_make_valid(limite), 32618)
+stopifnot(all(c("COB_CORI","ZON_Detall","ZONIF_ACTU") %in% names(cob)))
+cob <- cob[!st_is_empty(cob), ]
+cob <- cob[st_geometry_type(cob) %in% c("POLYGON","MULTIPOLYGON"), ]
+normalizar <- function(x) iconv(tolower(trimws(as.character(x))), from="", to="ASCII//TRANSLIT")
+cob <- cob[normalizar(cob$COB_CORI) != "mares y oceanos", ]
+```
+
+# 2. Construcción de las variables
+
+## 2.1. Cobertura natural y zonificación
+
+La variable `COB_NATURAL` conserva el criterio operativo del análisis anterior. Se recomienda revisar la tabla de clases antes de ejecutar el resto del cuaderno: las denominaciones del shapefile deben corresponder a las utilizadas en la clasificación.
+
+```{r clasificacion}
+clases_naturales <- c(
+  "Bosque de mangle","Bosque denso alto de tierra firme","Bosque fragmentado",
+  "Bosque fragmentado con vegetación secundaria","Arbustal abierto",
+  "Vegetación secundaria alta","Aguas continentales","Lagunas costeras","Ríos",
+  "Zonas pantanosas","Vegetación acuática sobre cuerpos de agua","Pastos marinos",
+  "Herbazal","Herbazal arenoso abierto","Herbazal denso inundable",
+  "Herbazal denso inundable arbolado","Salitral","Playas"
+)
+# Ajustar nombres aquí si el shapefile utiliza otra denominación equivalente.
+cob$COB_NATURAL <- as.integer(normalizar(cob$COB_CORI) %in% normalizar(clases_naturales))
+tabla_clases <- as.data.frame(st_drop_geometry(cob)) |>
+  dplyr::count(COB_CORI, COB_NATURAL, sort=TRUE)
+knitr::kable(tabla_clases, caption="Clasificación operativa de coberturas (verificar antes de continuar)")
+```
+
+La agrupación de zonificación **no modifica las categorías oficiales**. Preservación se mantiene; Recuperación corresponde a Restauración; Protección y Producción A/B se agrupan como Uso sostenible. La subzona «Uso sostenible del bosque de mangle» se considera Preservación **solo para este ejercicio analítico**, conforme al criterio adoptado previamente.
+
+```{r zonificacion}
+z <- normalizar(cob$ZONIF_ACTU)
+d <- normalizar(cob$ZON_Detall)
+cob$ZON_GENERAL <- dplyr::case_when(
+  d == "uso sostenible del bosque de mangle" ~ "Preservacion",
+  z == "preservacion" ~ "Preservacion",
+  z == "recuperacion" ~ "Restauracion",
+  z %in% c("proteccion", "produccion tipo a", "produccion tipo b") ~ "Uso sostenible",
+  TRUE ~ NA_character_
+)
+knitr::kable(as.data.frame(table(cob$ZONIF_ACTU, cob$ZON_GENERAL, useNA="ifany")),
+             caption="Verificación de la reclasificación de zonificación")
+```
+
+
+```{r control-categorias}
+sin_zona <- unique(cob$ZONIF_ACTU[is.na(cob$ZON_GENERAL) & !is.na(cob$ZONIF_ACTU)])
+if (length(sin_zona)) stop("Revisar categorías de zonificación no reconocidas: ", paste(sin_zona, collapse="; "))
+```
+
+## 2.2. Cuadrícula de 1 km
+
+```{r cuadricula}
+territorio <- st_union(st_geometry(cob))
+origen <- floor(st_bbox(territorio)[c("xmin", "ymin")]/1000)*1000
+malla <- st_make_grid(territorio, cellsize=1000, square=TRUE, offset=origen)
+celdas <- st_sf(ID_CELDA=seq_along(malla), geometry=malla)
+celdas <- st_intersection(celdas, st_sf(geometry=territorio))
+celdas$AREA_CELDA_HA <- as.numeric(st_area(celdas))/10000
+cat("Celdas recortadas:", nrow(celdas))
+```
+
+## 2.3. Proporciones por celda
+
+Se intersectan las coberturas con la cuadrícula. La proporción natural se calcula como área natural / área efectiva; las proporciones de zonificación usan el mismo denominador. Las celdas con zonificación incompleta se excluyen **solo del conjunto analítico**.
+
+```{r proporciones, message=FALSE}
+inter <- suppressWarnings(st_intersection(
+  celdas["ID_CELDA"], cob[c("COB_NATURAL","ZON_GENERAL")]))
+inter$ha <- as.numeric(st_area(inter))/10000
+resumen <- inter |> st_drop_geometry() |>
+  group_by(ID_CELDA) |>
+  summarise(AREA_NATURAL_HA=sum(ha[COB_NATURAL==1], na.rm=TRUE),
+            Preservacion=sum(ha[ZON_GENERAL=="Preservacion"], na.rm=TRUE),
+            Restauracion=sum(ha[ZON_GENERAL=="Restauracion"], na.rm=TRUE),
+            Uso_sostenible=sum(ha[ZON_GENERAL=="Uso sostenible"], na.rm=TRUE),
+            .groups="drop")
+datos <- left_join(celdas, resumen, by="ID_CELDA") |>
+  mutate(PROP_NATURAL=AREA_NATURAL_HA/AREA_CELDA_HA,
+         PROP_PRESERVACION=Preservacion/AREA_CELDA_HA,
+         PROP_RESTAURACION=Restauracion/AREA_CELDA_HA,
+         PROP_USO_SOSTENIBLE=Uso_sostenible/AREA_CELDA_HA,
+         SUMA_ZON=PROP_PRESERVACION+PROP_RESTAURACION+PROP_USO_SOSTENIBLE)
+datos <- datos |> filter(is.finite(PROP_NATURAL), abs(SUMA_ZON-1)<0.001) |>
+  arrange(ID_CELDA) |> mutate(id=row_number())
+cat("Celdas aptas:", nrow(datos), "| Excluidas:", nrow(celdas)-nrow(datos), "\n")
+stopifnot(all(datos$PROP_NATURAL>=-1e-6 & datos$PROP_NATURAL<=1+1e-6))
+```
+
+La alineación a múltiplos de 1.000 m permite recuperar las 339 celdas iniciales del ejercicio SAR. Se excluyen ocho por zonificación incompleta y quedan 331. La proporción natural promedio es `r round(mean(datos$PROP_NATURAL)*100,2)` %; este promedio por celda no equivale al porcentaje de superficie natural de todo el DRMI.
+
+```{r descriptivos}
+knitr::kable(round(st_drop_geometry(datos)[,c("AREA_CELDA_HA","PROP_NATURAL",
+                   "PROP_PRESERVACION","PROP_RESTAURACION","PROP_USO_SOSTENIBLE")] |>
+                   summarise(across(everything(), list(media=mean, sd=sd, min=min, max=max))),3))
+ggplot(datos) + geom_sf(aes(fill=PROP_NATURAL), linewidth=0) +
+  scale_fill_viridis_c(limits=c(0,1), name="Prop. natural") +
+  labs(title="Proporción de cobertura natural por celda") + theme_minimal()
+```
+
+
+# 3. Definición de regiones espaciales
+
+## 3.1. Agrupación geográfica
+
+No se dispone de una división regional independiente para este ejercicio. Se agrupan las celdas mediante k-means sobre las coordenadas de los centros de la malla original (en km), sin utilizar la cobertura ni la zonificación para definir los grupos. Se propone inicialmente ocho sectores; se comprueba que cada uno tenga al menos 15 celdas y que sea posible estimar los tres coeficientes locales. Si no se cumple, se reduce el número de sectores. Son regiones analíticas, no unidades oficiales ni necesariamente contiguas. El número de grupos es una decisión exploratoria y condiciona los resultados.
+
+```{r regiones}
+stopifnot(nrow(celdas)==339, nrow(datos)==331)
+xy <- st_coordinates(st_centroid(malla[datos$ID_CELDA]))/1000
+tabla <- st_drop_geometry(datos)
+for (k in 8:3) {
+  set.seed(2026)
+  km <- kmeans(xy, centers=k, nstart=50)
+  grupos <- split(tabla, km$cluster)
+  apto <- all(vapply(grupos, function(g) nrow(g)>=15 &&
+    qr(model.matrix(~ PROP_PRESERVACION + PROP_RESTAURACION, g))$rank==3, logical(1)))
+  if (apto) break
+}
+stopifnot(apto)
+# Numeración de oeste a este según el centro de cada sector.
+orden <- order(km$centers[,1])
+datos$REGION <- factor(paste0("S", match(km$cluster, orden)), levels=paste0("S",seq_len(k)))
+tabla <- st_drop_geometry(datos)
+regiones <- datos |> group_by(REGION) |> summarise(.groups="drop")
+knitr::kable(tabla |> group_by(REGION) |> summarise(n=n(),
+  Natural=mean(PROP_NATURAL), Preservacion=mean(PROP_PRESERVACION),
+  Restauracion=mean(PROP_RESTAURACION), sd_P=sd(PROP_PRESERVACION),
+  sd_R=sd(PROP_RESTAURACION)), digits=3)
+ggplot(datos)+geom_sf(aes(fill=REGION),color="white",linewidth=.1)+
+  labs(title="Sectores geográficos del DRMI",fill="Sector")+theme_minimal()
+```
+
+Se obtuvieron seis sectores, con 37 a 63 celdas cada uno. S4 presenta la mayor proporción natural promedio (92,1 %) y también la mayor proporción de preservación (80,4 %). En S5 la cobertura natural promedio es apenas del 15,8 %. Estas diferencias justifican explorar los modelos regionales, aunque por sí solas no demuestran que las pendientes sean distintas. Las diferencias en las medias de cobertura pueden estar asociadas a la composición de la zonificación; por eso no basta con comparar los promedios regionales. Con pocos grupos, las varianzas aleatorias deben interpretarse con cautela.
+
+## 3.2. Vecindad y exploración
+
+```{r exploracion}
+nb <- poly2nb(datos, queen=TRUE, row.names=as.character(datos$id))
+lw <- nb2listw(nb, style="W", zero.policy=TRUE)
+cat("Componentes:", n.comp.nb(nb)$nc, "| Islas:", sum(card(nb)==0))
+mi <- function(x) {
+  set.seed(2026)
+  a <- moran.mc(x,lw,nsim=999,zero.policy=TRUE,alternative="two.sided")
+  c(Moran=unname(a$statistic),p_Moran=a$p.value)
+}
+mi(tabla$PROP_NATURAL)
+long <- tabla |> pivot_longer(c(PROP_PRESERVACION,PROP_RESTAURACION),names_to="Variable",values_to="Proporcion")
+ggplot(long,aes(Proporcion,PROP_NATURAL))+geom_point(aes(color=REGION),alpha=.5)+
+  geom_smooth(aes(color=REGION),method="lm",se=FALSE)+
+  geom_smooth(method="lm",se=FALSE,color="black",linetype=2)+
+  facet_wrap(~Variable)+theme_minimal()+labs(y="Cobertura natural",color="Sector")
+```
+
+El índice de Moran de la cobertura natural es 0,787, lo que indica que las celdas con proporciones similares tienden a localizarse cerca unas de otras. En las gráficas por sector, las rectas son relaciones bivariadas; la regresión múltiple permitirá comparar los efectos manteniendo constante el otro predictor.
+
+# 4. Regímenes espaciales
+
+## 4.1. Regresión global e interceptos fijos
+
+```{r ols}
+f0 <- PROP_NATURAL ~ PROP_PRESERVACION + PROP_RESTAURACION
+m0 <- lm(f0,tabla)
+m_fe <- lm(update(f0,.~.+REGION),tabla)
+m_reg <- lm(PROP_NATURAL ~ REGION*(PROP_PRESERVACION+PROP_RESTAURACION),tabla)
+summary(m0)
+summary(m_fe)
+summary(m_reg)
+```
+
+En el modelo global, los coeficientes de preservación (0,858) y restauración (0,544) son positivos respecto al uso sostenible. Por ejemplo, diez puntos porcentuales adicionales de preservación, en reemplazo de uso sostenible y manteniendo constante la restauración, se asocian con 8,58 puntos porcentuales adicionales de cobertura natural. El R² aumenta de 0,683 a 0,762 al incorporar interceptos regionales y a 0,839 al permitir también pendientes distintas. El segundo modelo permite un intercepto diferente por sector y pendientes comunes. El tercero permite que los tres coeficientes varíen. Esta formulación con interacciones es el equivalente en R a los regímenes OLS con varianza residual común del capítulo.
+
+## 4.2. Estabilidad de coeficientes (Chow)
+
+```{r chow}
+chow <- anova(m0,m_reg)
+chow
+anova(m0,m_fe)
+anova(m_fe,m_reg)
+# Contrastes individuales: restringir un coeficiente cada vez.
+restr <- list(Intercepto=lm(PROP_NATURAL~PROP_PRESERVACION+PROP_RESTAURACION+
+  REGION:PROP_PRESERVACION+REGION:PROP_RESTAURACION,tabla),
+  Preservacion=lm(PROP_NATURAL~REGION+PROP_PRESERVACION+REGION*PROP_RESTAURACION,tabla),
+  Restauracion=lm(PROP_NATURAL~REGION+PROP_RESTAURACION+REGION*PROP_PRESERVACION,tabla))
+knitr::kable(do.call(rbind,lapply(restr,function(m) {
+  a <- anova(m,m_reg); c(F=a$F[2],p=a$`Pr(>F)`[2])
+})),digits=4)
+lmtest::bptest(m_reg)
+lmtest::coeftest(m_reg,vcov.=sandwich::vcovHC(m_reg,type="HC3"))
+```
+
+La prueba global de Chow presenta F = 20,19 y p < 2,2 × 10⁻¹⁶. Los contrastes individuales también indican diferencias en el intercepto y en ambas pendientes. Sin embargo, Breusch-Pagan (p = 0,00048) muestra que la varianza residual no es constante. Por tanto, estos resultados se toman como evidencia exploratoria de heterogeneidad y no como una prueba definitiva, especialmente por la autocorrelación residual. Los errores HC3 corrigen la heterocedasticidad, pero no la dependencia espacial.
+
+## 4.3. Coeficientes regionales
+
+```{r efectos-fijos}
+nd <- data.frame(REGION=levels(tabla$REGION),PROP_PRESERVACION=0,PROP_RESTAURACION=0)
+coef_reg <- data.frame(REGION=nd$REGION,Intercepto=predict(m_reg,nd),
+  Preservacion=predict(m_reg,transform(nd,PROP_PRESERVACION=1))-predict(m_reg,nd),
+  Restauracion=predict(m_reg,transform(nd,PROP_RESTAURACION=1))-predict(m_reg,nd),
+  Intercepto_FE=predict(m_fe,nd))
+knitr::kable(coef_reg,digits=3)
+mapa_reg <- function(t,col,titulo) {
+  ggplot(left_join(regiones,t,by="REGION"))+geom_sf(aes(fill=.data[[col]]),linewidth=.15)+
+    scale_fill_viridis_c()+labs(title=titulo,fill="Coef.")+theme_minimal()
+}
+(mapa_reg(coef_reg,"Intercepto_FE","Intercepto fijo")+mapa_reg(coef_reg,"Intercepto","Intercepto por régimen"))/
+(mapa_reg(coef_reg,"Preservacion","Preservación")+mapa_reg(coef_reg,"Restauracion","Restauración"))
+```
+
+S4 es el sector que más se aparta del comportamiento general: su intercepto es 0,755 y sus pendientes son 0,224 para preservación y −0,230 para restauración. En contraste, S1 presenta pendientes cercanas a 0,88 para ambas categorías. La pendiente negativa de S4 no implica que la restauración reduzca la cobertura natural; puede reflejar la composición y distribución de las coberturas en ese sector.
+
+El intercepto representa una celda completamente de uso sostenible. Una pendiente de 0,5 indica que sustituir diez puntos porcentuales de uso sostenible por esa categoría se asocia con cinco puntos porcentuales adicionales de cobertura natural. Los extremos pueden ser extrapolaciones si no están representados en un sector.
+
+# 5. Modelos jerárquicos con lme4
+
+## 5.1. Intercepto y pendientes aleatorias
+
+```{r mixtos}
+ctrl <- lmerControl(optimizer="bobyqa",optCtrl=list(maxfun=200000))
+m_null <- lmer(PROP_NATURAL~1+(1|REGION),tabla,REML=FALSE,control=ctrl)
+m_int <- lmer(update(f0,.~.+(1|REGION)),tabla,REML=FALSE,control=ctrl)
+m_p <- lmer(update(f0,.~.+(1+PROP_PRESERVACION||REGION)),tabla,REML=FALSE,control=ctrl)
+m_mix <- lmer(update(f0,.~.+(1+PROP_PRESERVACION+PROP_RESTAURACION||REGION)),tabla,REML=FALSE,control=ctrl)
+summary(m_int)
+summary(m_p)
+summary(m_mix)
+```
+
+Entre los modelos mixtos, el AIC disminuye de −72,33 con intercepto aleatorio a −87,61 al incluir la pendiente de preservación y a −141,53 al permitir que ambas pendientes varíen. Esto indica que la variación regional no se limita al nivel inicial de cobertura natural. Se estiman pendientes aleatorias independientes para evitar ajustar demasiadas covarianzas con pocos sectores. Los efectos aleatorios permiten compartir información entre regiones, a diferencia de las regresiones separadas. Se usa máxima verosimilitud para comparar AIC.
+
+## 5.2. ICC y varianzas
+
+```{r icc}
+icc <- function(m) {
+  v <- as.numeric(VarCorr(m)$REGION[1,1]); v/(v+sigma(m)^2)
+}
+ICC <- c(Nulo=icc(m_null),Ajustado=icc(m_int))
+ICC
+VarCorr(m_mix)
+knitr::kable(data.frame(Modelo=c("Intercepto","Pendiente P","Dos pendientes"),
+  Singular=sapply(list(m_int,m_p,m_mix),isSingular)))
+```
+
+El ICC disminuye de 0,381 en el modelo nulo a 0,229 en el ajustado. Parte de las diferencias iniciales entre sectores está asociada con la zonificación, pero queda variabilidad regional sin explicar. En el modelo de pendientes aleatorias, la varianza de restauración (0,115) supera la de preservación (0,070), lo que sugiere una mayor variación regional de su asociación con la cobertura natural.
+
+Después de controlar por la zonificación, el `r round(100*ICC['Ajustado'],1)` % de la varianza residual del modelo de intercepto aleatorio corresponde a diferencias entre sectores. El ICC no es constante en un modelo de pendientes aleatorias. Un ajuste singular indica que al menos una varianza está en el límite o no se identifica bien; no debe interpretarse como evidencia firme de heterogeneidad.
+
+## 5.3. Efectos aleatorios e intervalos
+
+```{r blups}
+re <- ranef(m_mix,condVar=TRUE)$REGION
+# Para ||, lme4 devuelve una lista de varianzas condicionales por término.
+pv <- attr(re,"postVar")
+se <- if(is.list(pv)) do.call(cbind,lapply(pv,function(a) sqrt(as.numeric(a[1,1,])))) else
+  t(vapply(seq_len(nrow(re)),function(i) sqrt(diag(pv[,,i])),numeric(ncol(re))))
+blup <- bind_rows(lapply(seq_len(ncol(re)),function(j) data.frame(
+  REGION=rownames(re),Variable=names(re)[j],Desviacion=re[[j]],
+  Coeficiente=fixef(m_mix)[names(re)[j]]+re[[j]],SE=se[,j])))
+blup <- blup |> mutate(LI=Coeficiente-1.96*SE,LS=Coeficiente+1.96*SE)
+knitr::kable(blup,digits=3)
+ggplot(blup,aes(Coeficiente,REGION))+geom_point()+geom_errorbar(aes(xmin=LI,xmax=LS),orientation="y",width=.2)+
+  facet_wrap(~Variable,scales="free_x")+theme_minimal()+labs(x="Coeficiente regional (intervalo condicional aproximado)")
+mapa_reg(filter(blup,Variable=="(Intercept)"),"Desviacion","Desviación del intercepto")+
+  mapa_reg(filter(blup,Variable=="PROP_PRESERVACION"),"Coeficiente","Pendiente de preservación")
+```
+
+En el modelo mixto, las pendientes de restauración estimadas para S1 y S4 son 0,857 y −0,061, respectivamente. El intervalo condicional de S4 incluye cero, por lo que no se puede afirmar que la asociación local sea negativa. Para preservación, S4 también presenta la pendiente más baja (0,333), mientras que S5 alcanza 1,086. Los intervalos representan incertidumbre condicional de los efectos aleatorios, sin incorporar toda la incertidumbre de los efectos fijos. No son pruebas de diferencias entre pares de sectores.
+
+# 6. Evaluación de los modelos gaussianos
+
+```{r comparacion}
+mods <- list(Global=m0,Fijos=m_fe,Regimenes=m_reg,Intercepto=m_int,Pendiente_P=m_p,Pendientes=m_mix)
+r2mix <- function(m) {
+  vf <- var(predict(m,re.form=NA)); vr <- mean(Matrix::rowSums((getME(m,"Z") %*% getME(m,"Lambda"))^2))*sigma(m)^2
+  den <- vf+vr+sigma(m)^2; c(R2_marginal=vf/den,R2_condicional=(vf+vr)/den)
+}
+eval_gauss <- function(m) {
+  y <- tabla$PROP_NATURAL; a <- fitted(m); e <- y-a
+  r2 <- if(inherits(m,"merMod")) r2mix(m) else rep(summary(m)$r.squared,2)
+  names(r2) <- c("R2_marginal","R2_condicional")
+  c(AIC=AIC(m),BIC=BIC(m),Parametros=attr(logLik(m),"df"),r2,
+    RMSE=sqrt(mean(e^2)),MAE=mean(abs(e)),Fuera_01=sum(a<0|a>1),mi(e))
+}
+comparacion <- as.data.frame(t(sapply(mods,eval_gauss)))
+knitr::kable(comparacion,digits=4)
+```
+
+El modelo de regímenes presenta el menor AIC (−197,00), con 19 parámetros, frente a −141,53 y siete parámetros del modelo mixto con ambas pendientes aleatorias. Sus RMSE son muy similares (0,1697 y 0,1705). El modelo mixto alcanza un R² condicional de 0,869, frente a un marginal de 0,468, lo que muestra el aporte de los efectos regionales al ajuste. Además, solo tres de sus valores ajustados quedan fuera de [0,1], frente a diez del modelo de regímenes. Esto no elimina la limitación de utilizar una distribución gaussiana para proporciones.
+
+El menor AIC corresponde a `r rownames(comparacion)[which.min(comparacion$AIC)]`. El R² marginal mide el aporte de los efectos fijos y el condicional incluye los aleatorios; para OLS ambos coinciden. El ajuste dentro de muestra no demuestra capacidad predictiva fuera de ella. El número de parámetros de los mixtos cuenta parámetros de varianza, no cada BLUP como coeficiente libre.
+
+```{r diagnosticos,fig.height=7}
+res <- bind_rows(lapply(names(mods),function(n) data.frame(ID_CELDA=tabla$ID_CELDA,
+  Modelo=n,Observado=tabla$PROP_NATURAL,Ajustado=fitted(mods[[n]])))) |> mutate(Residuo=Observado-Ajustado)
+ggplot(res,aes(Observado,Ajustado))+geom_point(alpha=.5)+geom_abline(color="firebrick",linetype=2)+
+  facet_wrap(~Modelo)+theme_minimal()
+mapas <- left_join(datos,res,by="ID_CELDA")
+ggplot(mapas)+geom_sf(aes(fill=Residuo),linewidth=0)+facet_wrap(~Modelo)+
+  scale_fill_gradient2(low="#2166ac",mid="white",high="#b2182b",midpoint=0)+theme_minimal()
+```
+
+```{r residuos-marginales}
+e_marg <- tabla$PROP_NATURAL-predict(m_mix,re.form=NA)
+e_cond <- residuals(m_mix)
+knitr::kable(rbind(Marginal=mi(e_marg),Condicional=mi(e_cond)),digits=4)
+par(mfrow=c(1,2)); plot(fitted(m_mix),e_cond,xlab="Ajustado",ylab="Residuo"); abline(h=0,lty=2)
+qqnorm(e_cond); qqline(e_cond); par(mfrow=c(1,1))
+```
+
+El Moran residual disminuye de 0,644 en el modelo global a 0,370 en los regímenes y a 0,397 en el modelo mixto con ambas pendientes. En este último, el Moran de los residuos marginales es 0,648: la reducción aparece al incorporar los efectos regionales en la predicción. Aun así, queda dependencia positiva entre vecinos. El Moran condicional permite revisar si persiste dependencia entre celdas después de introducir los sectores. Los p de permutación se usan como diagnóstico exploratorio, no como pruebas exactas para residuos ajustados. Los efectos regionales no sustituyen automáticamente una estructura CAR.
+
+# 7. Modelos jerárquicos bayesianos con INLA
+
+Se conserva la familia gaussiana. Se asigna un índice por sector a cada efecto y se utiliza el predictor como peso de la pendiente aleatoria. No se incluye offset ni `group` adicional, pues solo se necesita una pendiente por sector. Se usan priors PC independientes para las desviaciones estándar de los efectos aleatorios (probabilidad 0,05 de superar 0,5 unidades de proporción por unidad de predictor).
+
+```{r inla-preparar}
+library(INLA)
+
+b <- tabla
+b$g0 <- b$gP <- b$gR <- as.integer(b$REGION)
+
+prior <- list(prec=list(prior="pc.prec", param=c(.5,.05)))
+
+ajustar <- function(fm) INLA::inla(
+  fm, data=b,
+  family="gaussian",
+  control.predictor=list(compute=TRUE),
+  control.compute=list(dic=TRUE, waic=TRUE),
+  verbose=TRUE
+)
+```
+
+```{r inla-modelos,results="hide"}
+i0 <- ajustar(f0)
+i1 <- ajustar(PROP_NATURAL~PROP_PRESERVACION+PROP_RESTAURACION+f(g0,model="iid",hyper=prior))
+i2 <- ajustar(PROP_NATURAL~PROP_PRESERVACION+PROP_RESTAURACION+f(g0,model="iid",hyper=prior)+
+  f(gP,PROP_PRESERVACION,model="iid",hyper=prior)+f(gR,PROP_RESTAURACION,model="iid",hyper=prior))
+summary(i0)
+summary(i1)
+summary(i2)
+```
+
+```{r inla-efectos}
+bi <- list(Global=i0,Intercepto=i1,Pendientes=i2)
+comp_i <- t(sapply(bi,function(m) {
+  a <- m$summary.fitted.values$mean; e <- b$PROP_NATURAL-a
+  c(DIC=m$dic$dic,WAIC=m$waic$waic,RMSE=sqrt(mean(e^2)),mi(e))
+}))
+knitr::kable(comp_i,digits=4)
+efectos_i <- bind_rows(lapply(c("g0","gP","gR"),function(v) {
+  a <- i2$summary.random[[v]]
+  data.frame(REGION=levels(b$REGION)[a$ID],Efecto=v,Media=a$mean,LI=a$`0.025quant`,LS=a$`0.975quant`)
+}))
+knitr::kable(efectos_i,digits=3)
+ggplot(efectos_i,aes(Media,REGION))+geom_vline(xintercept=0,linetype=2)+geom_point()+
+  geom_errorbar(aes(xmin=LI,xmax=LS),orientation="y",width=.2)+facet_wrap(~Efecto,scales="free_x")+theme_minimal()
+```
+
+En INLA, el WAIC pasa de −0,58 en el modelo global a −85,18 con interceptos aleatorios y −188,18 con pendientes aleatorias. El DIC sigue el mismo orden. En el último modelo, las asociaciones globales de preservación (0,815; intervalo de credibilidad del 95 %: 0,552 a 1,082) y restauración (0,496; 0,176 a 0,812) son positivas. S4 presenta una desviación positiva del intercepto (0,442) y desviaciones negativas de ambas pendientes cuyos intervalos excluyen cero. S1 presenta una desviación positiva de restauración (0,359; 0,025 a 0,710). Estas desviaciones se interpretan respecto al promedio global, no como pendientes totales.
+
+El menor WAIC se obtiene con `r rownames(comp_i)[which.min(comp_i[,'WAIC'])]`. Los intervalos de INLA son intervalos de credibilidad de las desviaciones regionales respecto al efecto global. No se compara directamente DIC o WAIC con AIC. Se omite CPO porque en el ejercicio anterior causó problemas de ejecución.
+
+# 8. Complemento logístico: dominancia de cobertura natural
+
+## 8.1. Modelos binarios
+
+Para reproducir la actividad de ROC se define una celda dominante en cobertura natural cuando esta ocupa al menos la mitad de su área efectiva. Este umbral es operativo, no normativo. Se pierde información al convertir la proporción en una variable binaria, por lo que el análisis gaussiano sigue siendo el principal.
+
+```{r logistica}
+tabla$Y_bin <- as.integer(tabla$PROP_NATURAL>=.5)
+knitr::kable(table(tabla$REGION,tabla$Y_bin))
+fbin <- Y_bin~PROP_PRESERVACION+PROP_RESTAURACION
+b0 <- glm(fbin,tabla,family=binomial())
+bfe <- glm(update(fbin,.~.+REGION),tabla,family=binomial())
+bint <- glmer(update(fbin,.~.+(1|REGION)),tabla,family=binomial(),control=glmerControl(optimizer="bobyqa"))
+bmix <- glmer(update(fbin,.~.+(1+PROP_PRESERVACION+PROP_RESTAURACION||REGION)),tabla,
+  family=binomial(),control=glmerControl(optimizer="bobyqa",optCtrl=list(maxfun=200000)))
+summary(bint)
+summary(bmix)
+cat("Ajuste singular de pendientes:",isSingular(bmix))
+```
+
+```{r logistica-evaluacion}
+logmods <- list(Global=b0,Fijos=bfe,Intercepto=bint,Pendientes=bmix)
+ll0 <- as.numeric(logLik(glm(Y_bin~1,tabla,family=binomial())))
+auc_seguro <- function(y,p) if(length(unique(y))<2) NA_real_ else
+  as.numeric(pROC::auc(pROC::roc(y,p,levels=c(0,1),direction="<",quiet=TRUE)))
+knitr::kable(t(sapply(logmods,function(m) c(AIC=AIC(m),Parametros=attr(logLik(m),"df"),
+  McFadden=1-as.numeric(logLik(m))/ll0,AUC=auc_seguro(tabla$Y_bin,fitted(m))))),digits=4)
+vg <- as.numeric(VarCorr(bint)$REGION[1,1])
+cat("ICC logístico (escala latente):",vg/(vg+pi^2/3))
+```
+
+En el ejercicio binario, los interceptos fijos presentan el menor AIC (150,11). Entre los mixtos, el intercepto aleatorio (163,34) es preferible al de pendientes aleatorias (166,27), que además es singular por una varianza de preservación igual a cero. El AUC del intercepto aleatorio es 0,973 y su ICC latente es 0,524. Este último no se compara directamente con el ICC gaussiano. El pseudo-R² de McFadden se calcula frente al modelo logístico nulo global; en los mixtos usa la verosimilitud integrada y no equivale al R² gaussiano. El ICC logístico se expresa en la escala latente.
+
+## 8.2. ROC por sector
+
+```{r roc}
+tabla$Prob <- fitted(bint)
+roc_tab <- tabla |> group_by(REGION) |> summarise(n=n(),Positivos=sum(Y_bin),AUC=auc_seguro(Y_bin,Prob))
+knitr::kable(roc_tab,digits=3)
+roc_list <- lapply(split(tabla,tabla$REGION),function(g) if(length(unique(g$Y_bin))==2)
+  pROC::roc(g$Y_bin,g$Prob,levels=c(0,1),direction="<",quiet=TRUE) else NULL)
+roc_list <- Filter(Negate(is.null),roc_list)
+if(length(roc_list)) print(pROC::ggroc(roc_list,legacy.axes=TRUE)+geom_abline(linetype=2)+theme_minimal()+
+  labs(title="ROC por sector: intercepto aleatorio",x="1 - Especificidad",y="Sensibilidad",color="Sector"))
+```
+
+El AUC varía entre 0,842 en S3 y 0,997 en S6. S4 tiene 61 celdas dominadas por cobertura natural y solo dos de la clase contraria, por lo que su AUC de 0,910 debe interpretarse con especial cautela. Aunque la discriminación dentro de la muestra es alta, no se ha evaluado el desempeño en celdas nuevas. Las regiones con una sola clase no tienen AUC definido. Las curvas son de ajuste dentro de muestra y no validación independiente. Una separación completa o advertencias de convergencia en los modelos logísticos requieren cautela; no se interpretan coeficientes extremos como efectos reales.
+
+# 9. Conclusiones
+
+- La relación entre la zonificación ambiental y la proporción de cobertura natural no es uniforme en los seis sectores analizados del DRMI Bahía de Cispatá. La prueba de Chow (F = 20,19; p < 2,2 × 10⁻¹⁶) y el aumento del R² de 0,683 a 0,839 al incorporar regímenes espaciales respaldan esta interpretación, aunque la dependencia residual limita la inferencia del contraste clásico.
+- En general, las zonas de preservación y restauración se asocian con mayores proporciones de cobertura natural que las de uso sostenible. Sin embargo, la magnitud de esta asociación cambia entre sectores. S4 presenta una cobertura natural elevada incluso en el nivel de referencia estimado y pendientes menores que las de los demás sectores. La restauración muestra mayor variabilidad regional que la preservación en el modelo mixto.
+- El ICC ajustado de 0,229 indica que, después de considerar la zonificación, aproximadamente el 23 % de la varianza residual del modelo de intercepto aleatorio corresponde a diferencias entre sectores. Los regímenes espaciales obtuvieron el menor AIC (−197,00), mientras que el modelo con interceptos y pendientes aleatorias fue el mejor entre los mixtos y también entre los modelos ajustados con INLA (WAIC = −188,18). Este último enfoque permite representar las diferencias regionales compartiendo información entre sectores.
+- La inclusión de efectos regionales reduce la autocorrelación residual, pero no la elimina. El Moran pasa de 0,644 a 0,397 con las pendientes aleatorias. Por tanto, la heterogeneidad regional y la dependencia entre celdas vecinas son características distintas que convendría considerar conjuntamente en un análisis posterior.
+- El ejercicio logístico complementario muestra una buena discriminación dentro de la muestra (AUC de 0,973 para el intercepto aleatorio), aunque el desempeño varía entre sectores. No se justifica seleccionar el modelo logístico de pendientes aleatorias debido a su ajuste singular y mayor AIC frente al de intercepto aleatorio.
+- Los resultados describen asociaciones espaciales y no permiten atribuir causalmente la presencia de cobertura natural a la zonificación. La división en seis sectores es exploratoria, las celdas parciales tienen igual peso que las completas y la respuesta gaussiana puede producir estimaciones fuera del intervalo de proporciones. Estas condiciones deben tenerse en cuenta al interpretar los resultados para el área protegida.
+
+
+```{r sesion,results="hide"}
+sessionInfo()
+```
