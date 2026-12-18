@@ -1,0 +1,600 @@
+---
+title: "Análisis geoespacial — DRMI Bahía de Cispatá, La Balsa y Tinajones"
+subtitle: "Estructura espacial a corta distancia y continuidad temporal de la pérdida arbórea"
+author: "Valeria Aguiar Aguirre"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    number_sections: false
+    mathjax: default
+---
+
+<style>
+body, body *, pre, code, kbd, samp, .hljs, .MathJax {font-family: "Times New Roman", Times, serif !important;}
+body {font-size: 17px; line-height: 1.55;}
+h1,h2,h3 {color:#24483e;} table {font-size: 15px;} caption {color:#444;}
+</style>
+
+```{r configuracion, include=FALSE}
+
+paquetes <- c('sf','terra','dplyr','tidyr','ggplot2','gstat','FNN','knitr','scales')
+faltan <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly=TRUE)]
+if(length(faltan)) stop('Instale primero: install.packages(c(',paste(sprintf('"%s"',faltan),collapse=', '),'))')
+invisible(lapply(paquetes, library, character.only=TRUE))
+set.seed(2026)
+knitr::opts_chunk$set(cache=FALSE, message=FALSE, warning=FALSE, results="hide", fig.width=10, fig.height=6, dpi=150)
+theme_set(theme_minimal(base_family='serif',base_size=13)+theme(plot.title=element_text(face='bold'),legend.position='bottom',panel.grid.minor=element_blank()))
+fmt <- function(x,d=2) formatC(x,digits=d,format='f',decimal.mark=',',big.mark='.')
+tabla <- function(x,cap=NULL,d=4) knitr::kable(x,digits=d,caption=cap,row.names=FALSE)
+periodos <- c('2004–2009','2010–2015','2004–2015 (acumulado)')
+variables <- setNames(c('p1','p2','pt'),periodos)
+colper <- setNames(c('#4575B4','#B2182B','#287D65'),periodos)
+res <- 90
+res_bin <- 30 # aproximación nominal; cambiar si se conoce la resolución proyectada original
+
+nfold <- 3L
+bloque <- 900 # metros (10 celdas de 90 m)
+nvec <- 32L
+max_valid <- 1500L # celdas de evaluación por fold, mismas para los tres periodos
+cut_local <- 1500 # metros
+cut_sens <- 3000 # metros
+raices <- c('.', 'Entrega2','C:/Users/Usuario/Desktop/Maestría 2026/Análisis Geoespacial/Entrega2')
+raices <- raices[dir.exists(file.path(raices,'Datos','Shapes'))]
+if(!length(raices)) stop('No se encontró Datos/Shapes. Ubique el Rmd en Entrega2.')
+shapes <- file.path(raices[1],'Datos','Shapes')
+archivo <- file.path(shapes,'Deforestacion_2004_2015_geoestadistica.shp')
+archivo_cob <- file.path(shapes,'CoberturasDRMI.shp')
+archivo_lim <- file.path(shapes,'Limite','runap_id_pnn_03100001.shp')
+stopifnot(file.exists(archivo))
+salida <- file.path(raices[1], 'Resultados_Kriging_90m'); dir.create(salida,recursive=TRUE,showWarnings=FALSE)
+# FALSE: respetar exactamente el dominio del shapefile entregado.
+excluir_mar <- FALSE
+if(excluir_mar) stopifnot(all(file.exists(c(archivo_cob,archivo_lim))))
+leer <- function(p) {
+  x <- st_read(p,quiet=TRUE)
+  if(is.na(st_crs(x))) stop('CRS desconocido: ',p)
+  x <- st_transform(x,32618)
+  malos <- !st_is_valid(x); malos[is.na(malos)] <- TRUE
+  if(any(malos)) x <- st_make_valid(x)
+  x <- suppressWarnings(st_collection_extract(x,'POLYGON'))
+  x[!st_is_empty(x) & as.numeric(st_area(x))>0,]
+}
+normalizar <- function(x) iconv(tolower(trimws(as.character(x))),to='ASCII//TRANSLIT')
+orden <- function(d){d$Periodo<-factor(d$Periodo,levels=periodos);d}
+# Cache reproducible durante Knit; en consola funciona sin exigir current_input().
+archivos <- list.files(shapes,pattern='^Deforestacion_2004_2015_geoestadistica\\.',full.names=TRUE)
+if(excluir_mar) archivos <- c(archivos,list.files(shapes,pattern='^CoberturasDRMI\\.',full.names=TRUE),list.files(dirname(archivo_lim),pattern='^runap_id_pnn_03100001\\.',full.names=TRUE))
+actual <- tryCatch(knitr::current_input(dir=TRUE),error=function(e) NULL)
+cache_ok <- is.character(actual) && length(actual)==1L && !is.na(actual) && nzchar(actual) && file.exists(actual)
+clave <- list(md5=tools::md5sum(archivos),codigo=if(cache_ok) tools::md5sum(actual) else NULL,mar=excluir_mar,version=R.version.string,paquetes=sapply(paquetes,function(p)as.character(packageVersion(p))),config=c(res,res_bin,nfold,bloque,nvec,max_valid,cut_local,cut_sens))
+reusar <- function(nombre,fun,extra=NULL){
+ if(!cache_ok) return(fun())
+ p <- file.path(salida,paste0(nombre,'.rds')); k <- list(clave,extra)
+ if(file.exists(p)){
+   a <- tryCatch(readRDS(p),error=function(e)NULL)
+   if(!is.null(a)&&identical(a$key,k)) return(a$value)
+ }
+ v <- fun()
+ tmp <- tempfile(tmpdir=salida); saveRDS(list(key=k,value=v),tmp)
+ if(file.exists(p)) unlink(p)
+ if(!file.rename(tmp,p)) {unlink(tmp); warning('No fue posible guardar la caché.')}
+ v
+}
+
+```
+# 1. Planteamiento de la investigación
+
+## 1.1. Pregunta de investigación
+
+**¿A qué distancias se manifiesta la dependencia espacial de la pérdida de cobertura arbórea acumulada entre 2004 y 2015 en el DRMI Bahía de Cispatá, La Balsa y Tinajones, y en qué medida la distribución de las pérdidas de 2010–2015 se relaciona espacialmente con las registradas entre 2004 y 2009?**
+
+Como pregunta complementaria se evalúa si la estructura local observada permite reconstruir espacialmente la proporción de pérdida mediante kriging ordinario y métodos determinísticos.
+
+## 1.2. Enfoque metodológico
+
+Se analizan tres superficies en la misma cuadrícula: pérdida acumulada 2004–2015 (resultado principal), pérdida 2004–2009 y pérdida 2010–2015 (contrastes temporales). Cada uno de los dos subperiodos describe su propia estructura espacial; el semivariograma de 2010–2015, por sí solo, no permite estudiar la cercanía con la pérdida previa. Por ello, además del acumulado, se incorpora un análisis explícito de proximidad entre periodos.
+
+La ventana de doce años es acumulativa, no una tercera muestra independiente. Se conservan los dos intervalos de seis años para contextualizar el antes y después de la declaratoria; 2010 es un año de transición. No se realiza inferencia causal sobre el efecto del DRMI. La fuente Global Forest Watch registra pérdida de cobertura arbórea, no necesariamente deforestación permanente.
+
+# 2. Preparación de los datos
+
+## 2.1. Dominio espacial y superficies de pérdida
+
+Se conserva el dominio del shapefile preparado para este ejercicio, con sus ceros explícitos y sus huecos sin información (NA). Por defecto no se incorpora una máscara de coberturas adicional ni se elimina superficie marina: el insumo ya se encuentra recortado al área de estudio. Solo si se comprueba que contiene superficies marinas se debe activar `excluir_mar` y verificar la máscara. Se trabaja en UTM 18N, con una rasterización nominal de 30 m, sin afirmar que coincide exactamente con la malla original de GFW.
+
+Para cada píxel válido se define un indicador binario de pérdida por periodo. El acumulado es la unión de ambos periodos, de modo que un mismo píxel no se contabiliza dos veces. El cero significa que no se registró pérdida en la ventana correspondiente, no que necesariamente hubiera bosque intacto. El denominador será la superficie válida del insumo y no el bosque presente al inicio de cada periodo.
+
+```{r datos}
+resoluciones <- c(90,150,300,600)
+prep <- reusar('preparacion',function(){
+ def <- leer(archivo)
+ cc <- which(tolower(names(def))=='gridcode')
+ if(length(cc)!=1) stop('No se encontró gridcode.')
+ a <- suppressWarnings(as.numeric(as.character(def[[cc]])))
+ if(any(!is.na(a)&a!=floor(a))) stop('Códigos no enteros.')
+ if(all(is.na(a)|a %in% c(0,4:15))) a[a>0 & !is.na(a)] <- a[a>0 & !is.na(a)]+2000
+ if(any(!is.na(a)&!a %in% c(0,2004:2015))) stop('Valores fuera del periodo; revise gridcode.')
+ if(!any(a %in% 2004:2009)||!any(a %in% 2010:2015)) stop('Falta pérdida en un periodo; revise gridcode.')
+ if(!any(a==0,na.rm=TRUE)) stop('No hay ceros explícitos: revise el shapefile.')
+ def$anio <- a
+ bb <- st_bbox(def)
+ lo <- floor(bb[c('xmin','ymin')]/1800)*1800; hi <- ceiling(bb[c('xmax','ymax')]/1800)*1800
+ r <- terra::rast(xmin=lo[1],xmax=hi[1],ymin=lo[2],ymax=hi[2],resolution=res_bin,crs='EPSG:32618')
+ # Rasterizar directamente evita disolver todos los polígonos de pérdida.
+ mascara <- terra::rasterize(terra::vect(def),r,field=1,background=NA)
+ if(excluir_mar){
+   cob <- leer(archivo_cob); lim <- leer(archivo_lim)
+   if(!'COB_CORI' %in% names(cob)) stop('No se encontró COB_CORI.')
+   cob <- cob[!is.na(cob$COB_CORI)&normalizar(cob$COB_CORI)!='mares y oceanos',]
+   mc <- terra::rasterize(terra::vect(cob),r,field=1,background=NA)
+   ml <- terra::rasterize(terra::vect(lim),r,field=1,background=NA)
+   mascara <- terra::mask(terra::mask(mascara,mc),ml)
+ }
+ v <- terra::vect(def[!is.na(def$anio),])
+ minr <- terra::rasterize(v,r,field='anio',fun='min',background=NA)
+ maxr <- terra::rasterize(v,r,field='anio',fun='max',background=NA)
+ conf <- terra::mask(minr!=maxr,mascara)
+ nconf <- terra::global(conf,'sum',na.rm=TRUE)[1,1]
+ if(is.finite(nconf)&&nconf>0) stop('Polígonos de años distintos se superponen en ',nconf,' píxeles.')
+ year <- terra::mask(maxr,mascara)
+ valid <- terra::ifel(!is.na(year),1,NA)
+ b1 <- terra::ifel(is.na(year),NA,terra::ifel(year>=2004 & year<=2009,1,0))
+ b2 <- terra::ifel(is.na(year),NA,terra::ifel(year>=2010 & year<=2015,1,0))
+ area_pix <- res_bin^2/10000
+ s <- function(r) terra::global(r,'sum',na.rm=TRUE)[1,1]*area_pix
+ control <- data.frame(Indicador=c('Dominio rasterizado (ha)','Superficie válida (ha)','Sin información (ha)','Pérdida 2004–2009 (ha)','Pérdida 2010–2015 (ha)','Pérdida acumulada (ha)'),Valor=c(s(mascara),s(valid),s(mascara)-s(valid),s(b1),s(b2),s(b1)+s(b2)))
+ crear <- function(r){
+   f <- r/res_bin
+   ag <- terra::aggregate(c(mascara,valid,b1,b2),fact=f,fun='sum',na.rm=TRUE)
+   names(ag)<-c('dom','valid','n1','n2')
+   d <- as.data.frame(ag,xy=TRUE,cells=TRUE,na.rm=FALSE)
+   d <- d[which(d$dom>0 & d$valid/d$dom>=.95 & d$valid>=ceiling(f^2/2)),]
+   d$p1 <- 100*d$n1/d$valid; d$p2 <- 100*d$n2/d$valid
+   d$pt <- 100*(d$n1+d$n2)/d$valid
+   d$X <- d$x/1000; d$Y <- d$y/1000
+   stopifnot(nrow(d)>0,all(is.finite(d$pt)),all(d$pt<=100+1e-8))
+   d
+ }
+ list(control=control,bases=setNames(lapply(resoluciones,crear),resoluciones))
+})
+bases <- prep$bases
+area_pix <- res_bin^2/10000
+```
+
+```{r control, results='markup'}
+tabla(prep$control,'Control de superficie rasterizada',3)
+```
+
+## 2.2. Sensibilidad a la resolución espacial
+
+La variable de análisis es la proporción de superficie con pérdida arbórea por celda, expresada como porcentaje. Se comparan 90, 150, 300 y 600 m. Una celda de 90 m contiene nominalmente nueve píxeles de 30 m y tiene una superficie de 0,81 ha. Se retienen celdas con información en al menos 95% de su superficie de dominio y al menos la mitad de una celda completa. Se reporta el área incluida para identificar diferencias debidas a los bordes y al cambio de soporte.
+
+```{r escalas, results='markup'}
+resumen <- orden(bind_rows(lapply(resoluciones,function(r){
+ d <- bases[[as.character(r)]]
+ bind_rows(lapply(seq_along(periodos),function(j){
+ z <- d[[variables[j]]]
+ data.frame(Resolucion=r,Periodo=periodos[j],N=nrow(d),Positivas=sum(z>0),Ceros_pct=100*mean(z==0),Area_ha=sum(d$valid)*area_pix,Perdida_ha=sum(z*d$valid/100)*area_pix,Media_pct=mean(z),Varianza=var(z),Maximo_pct=max(z))
+ }))
+})))
+tabla(resumen,'Comparación de soportes espaciales',3)
+```
+
+## 2.3. Diagnóstico empírico con todas las celdas
+
+Se calcula el semivariograma de Matheron,
+
+$$\gamma(h)=\frac{1}{2N(h)}\sum_{(i,j)\in N(h)}[Z(s_i)-Z(s_j)]^2.$$
+
+Para aprovechar la malla regular se emplean correlaciones discretas mediante transformada rápida de Fourier (FFT), con relleno de ceros para evitar periodicidad artificial. Se contabilizan únicamente pares válidos y una sola orientación por par; no se muestrean celdas ni se construye una matriz de distancias de tamaño cuadrático. La semivarianza relativa se divide por la varianza empírica de cada superficie. La línea de referencia de uno no es una meseta impuesta.
+
+```{r funciones-vg}
+vg_grid <- function(d,r,z,cut=cut_sens,width=r,directional=FALSE){
+ stopifnot(nrow(d)==length(z),all(is.finite(z)),nrow(d)>1)
+ ix <- as.integer(round((d$x-min(d$x))/r))+1L
+ iy <- as.integer(round((d$y-min(d$y))/r))+1L
+ nx <- max(ix); ny <- max(iy)
+ stopifnot(!anyDuplicated(data.frame(ix,iy)))
+ px <- 2^ceiling(log2(2*nx-1)); py <- 2^ceiling(log2(2*ny-1))
+ m <- q <- matrix(0,px,py)
+ idx <- cbind(ix,iy)
+ m[idx] <- 1; q[idx] <- z
+ fm <- fft(m); fz <- fft(q); fs <- fft(q^2)
+ nmat <- Re(fft(Conj(fm)*fm,inverse=TRUE))/length(m)
+ smat <- Re(fft(Conj(fs)*fm+Conj(fm)*fs-2*Conj(fz)*fz,inverse=TRUE))/length(m)/2
+ k <- floor(cut/r)
+ off <- expand.grid(dx=0:min(k,nx-1),dy=seq.int(-min(k,ny-1),min(k,ny-1)))
+ off$h <- sqrt(off$dx^2+off$dy^2)*r
+ off <- off[(off$dx>0 | (off$dx==0 & off$dy>0)) & off$h<=cut+1e-8,]
+ ii <- cbind(off$dx%%px+1,off$dy%%py+1)
+ off$np <- pmax(round(nmat[ii]),0)
+ off$ss <- pmax(smat[ii],0)
+ ang <- (atan2(off$dx,off$dy)*180/pi)%%180
+ off$dir <- if(directional) (45*floor((ang+22.5)/45))%%180 else 0
+ off |> filter(np>0) |> mutate(bin=ceiling(h/width-1e-9)) |> group_by(dir,bin) |>
+   summarise(dist=weighted.mean(h,np)/1000,gamma=sum(ss)/sum(np),np=sum(np),.groups='drop')
+}
+# Comprobación reproducible del cálculo FFT contra el cálculo por pares.
+prueba <- data.frame(x=c(0,90,0,180),y=c(0,0,90,90))
+zp <- c(0,2,5,8)
+dd <- as.matrix(dist(prueba)); dif <- outer(zp,zp,'-')^2/2
+bruto <- upper.tri(dd)&dd<=270&dd>0
+bins <- ceiling(dd[bruto]/90-1e-9)
+check <- vg_grid(prueba,90,zp,270,90)
+stopifnot(all(check$np==as.numeric(table(bins))),isTRUE(all.equal(check$gamma,as.numeric(tapply(dif[bruto],bins,mean)),tolerance=1e-9)))
+vg_escalas <- reusar('variogramas_escalas',function()orden(bind_rows(lapply(resoluciones,function(r){
+ d <- bases[[as.character(r)]]
+ bind_rows(lapply(seq_along(periodos),function(j){
+ z <- d[[variables[j]]]; v <- vg_grid(d,r,z,cut_sens,r)
+ transform(v,Resolucion=paste(r,'m'),Periodo=periodos[j],Relativa=if(var(z)>0) gamma/var(z) else NA_real_)
+ }))
+}))))
+vg_escalas$Resolucion <- factor(vg_escalas$Resolucion,levels=paste(resoluciones,'m'))
+```
+
+```{r graf-escala, fig.height=7}
+ggplot(vg_escalas,aes(dist,Relativa,color=Periodo))+geom_hline(yintercept=1,linetype=2,color='grey55')+geom_line(linewidth=.65)+geom_point(aes(size=np))+facet_wrap(~Resolucion)+scale_color_manual(values=colper)+labs(title='Estructura espacial según la resolución',subtitle='Todos los pares válidos hasta 3 km',x='Distancia (km)',y='Semivarianza / varianza',size='Pares')
+```
+
+## 2.4. Selección de la escala principal
+
+Se establece el soporte de **90 m** como resolución principal para preservar el detalle observado en el diagnóstico previo. Los 150, 300 y 600 m se conservan como contraste de sensibilidad. No se selecciona una resolución por maximizar artificialmente la autocorrelación. La escala de la celda (90 m) y la distancia hasta la que se estudia la dependencia (1,5–3 km) son conceptos distintos.
+
+```{r base-principal}
+base <- bases[[as.character(res)]]
+stopifnot(nrow(base)>50,all(vapply(variables,function(v)var(base[[v]])>0,logical(1))))
+long <- orden(bind_rows(lapply(seq_along(periodos),function(j) transform(base,Periodo=periodos[j],z=base[[variables[j]]]))))
+mapa <- function(d,v,titulo,unidad='Pérdida (%)',div=FALSE){
+ p <- ggplot(d,aes(x,y,fill=.data[[v]]))+geom_tile(width=res,height=res)+coord_equal()+facet_wrap(~Periodo)+labs(title=titulo,x='Este (m)',y='Norte (m)')
+ if(div) p+scale_fill_gradient2(low='#2166AC',mid='white',high='#B2182B',name=unidad,na.value='grey90') else p+scale_fill_gradient(low='#FFF7E6',high='#B2182B',name=unidad,na.value='grey90')
+}
+xy <- function(d) as.matrix(d[,c('X','Y')])
+```
+
+# 3. Exploración de la pérdida arbórea
+
+## 3.1. Distribución y magnitud
+
+```{r exploracion, results='markup', fig.width=12}
+desc <- filter(resumen,Resolucion==res)
+tabla(desc,'Pérdida arbórea a 90 m',3)
+mapa(long,'z','Pérdida arbórea observada')
+```
+
+```{r texto-exploracion, results='asis',echo=FALSE}
+cat(sprintf('En el soporte de 90 m se registran **%s ha** en 2004–2009, **%s ha** en 2010–2015 y **%s ha** acumuladas. Los porcentajes de celdas sin pérdida son %s %%, %s %% y %s %%, respectivamente. La abundancia de ceros hace indispensable examinar también el error en celdas con pérdida.\n\n',fmt(desc$Perdida_ha[1]),fmt(desc$Perdida_ha[2]),fmt(desc$Perdida_ha[3]),fmt(desc$Ceros_pct[1]),fmt(desc$Ceros_pct[2]),fmt(desc$Ceros_pct[3])))
+```
+
+## 3.2. Tendencia espacial
+
+```{r tendencia, results='markup'}
+trend <- orden(bind_rows(lapply(seq_along(periodos),function(j){
+ d <- transform(base,z=base[[variables[j]]]); m <- lm(z~X+Y,d)
+ data.frame(Periodo=periodos[j],R2=summary(m)$r.squared)
+})))
+tabla(trend,'Fracción de variación asociada a tendencia lineal',3)
+```
+
+La tendencia lineal se utiliza como diagnóstico de heterogeneidad espacial; no se presupone que un campo sin tendencia lineal sea estacionario.
+
+# 4. Continuidad temporal de las pérdidas
+
+## 4.1. Proximidad a pérdidas anteriores
+
+Para cada celda se calcula la distancia euclidiana desde su centro hasta el centro de la celda más próxima que registró alguna pérdida en 2004–2009. Se utiliza la totalidad de las celdas válidas a 90 m. La distancia cero indica coincidencia en una misma celda de 90 m, no que un mismo píxel haya registrado pérdida dos veces. El análisis compara la pérdida de 2010–2015 en función de la distancia a pérdidas anteriores.
+
+```{r proximidad, results='markup'}
+base$dist_previa <- FNN::get.knnx(xy(base[base$p1>0,]),xy(base),k=1)$nn.dist[,1]*1000
+base$dist_previa[base$p1>0] <- 0
+bandas <- c('Misma celda','>0–270 m','>270–540 m','>540–900 m','>900–1500 m','>1500 m')
+base$banda <- cut(base$dist_previa,breaks=c(-Inf,1e-7,270+1e-7,540+1e-7,900+1e-7,1500+1e-7,Inf),labels=bandas,include.lowest=TRUE)
+prox <- base |> group_by(banda) |> summarise(Celdas=n(),Area_ha=sum(valid)*area_pix,Celdas_con_perdida=sum(p2>0),Perdida_ha=sum(n2)*area_pix,.groups='drop') |> mutate(Perdida_pct=100*Perdida_ha/Area_ha,Participacion_pct=100*Perdida_ha/sum(Perdida_ha))
+tabla(prox,'Pérdida 2010–2015 según distancia a la pérdida anterior',3)
+dist_desc <- base |> mutate(Grupo=ifelse(p2>0,'Con pérdida 2010–2015','Sin pérdida 2010–2015')) |> group_by(Grupo) |> summarise(N=n(),Distancia_mediana_m=median(dist_previa),Distancia_media_m=mean(dist_previa),P25_m=unname(quantile(dist_previa,.25)),P75_m=unname(quantile(dist_previa,.75)),.groups='drop')
+tabla(dist_desc,'Distancia a pérdida previa según ocurrencia posterior',2)
+```
+
+```{r graf-proximidad, fig.height=5}
+ggplot(prox,aes(banda,Perdida_pct))+geom_col(fill='#287D65',width=.72)+geom_text(aes(label=paste0(fmt(Perdida_pct,2),' %')),vjust=-.35,size=3.5)+scale_y_continuous(expand=expansion(mult=c(0,.16)))+labs(title='Magnitud de pérdida posterior según proximidad',subtitle='Porcentaje del área válida en cada intervalo de distancia',x='Distancia al centro de una celda con pérdida previa',y='Pérdida 2010–2015 (%)')+theme(axis.text.x=element_text(angle=20,hjust=1))
+```
+
+```{r mapa-proximidad}
+ggplot(base,aes(x,y))+geom_tile(aes(fill=banda),width=res,height=res)+geom_point(data=filter(base,p2>0),color='#222222',size=.28,alpha=.6)+coord_equal()+scale_fill_manual(values=setNames(c('#7B1520','#C44E42','#E79261','#F3C99C','#D9E4D6','#83ADA4'),bandas),drop=FALSE)+labs(title='Proximidad a las pérdidas anteriores',subtitle='Puntos negros: celdas con pérdida en 2010–2015',x='Este (m)',y='Norte (m)',fill='Distancia')
+```
+
+## 4.2. Interpretación
+
+```{r texto-prox, results='asis',echo=FALSE}
+a <- filter(base,p2>0); b <- filter(base,p2==0)
+if(nrow(a)&&nrow(b)){
+ cat(sprintf('Las celdas con pérdida de 2010–2015 se localizan a una distancia mediana de **%s m** de las pérdidas anteriores, frente a **%s m** en las celdas sin pérdida posterior. ',fmt(median(a$dist_previa),1),fmt(median(b$dist_previa),1)))
+ cat(if(median(a$dist_previa)<median(b$dist_previa)) 'Este contraste descriptivo indica mayor proximidad de las celdas con pérdida posterior.' else 'La mediana no indica una mayor proximidad de las celdas con pérdida posterior.')
+ cat(sprintf(' El %s %% del área con pérdida posterior se ubica a 540 m o menos de una celda previamente afectada; dichas bandas contienen el %s %% de la superficie válida.\n\n',fmt(100*sum(base$n2[base$dist_previa<=540+1e-7])/sum(base$n2)),fmt(100*sum(base$valid[base$dist_previa<=540+1e-7])/sum(base$valid))))
+}
+```
+
+Este análisis identifica asociación espacial entre ventanas temporales. No establece que la pérdida anterior cause la posterior, ni estima una probabilidad de deforestación condicionada al bosque disponible. Para una inferencia de riesgo sería necesaria una máscara de bosque susceptible de pérdida al inicio de cada intervalo y un diseño que controle factores ambientales y antrópicos. No se aplica una prueba de independencia convencional a celdas espacialmente correlacionadas.
+
+# 5. Semivariogramas a corta distancia
+
+## 5.1. Estructura local y sensibilidad a la ventana de análisis
+
+La ventana primaria se limita a 1,5 km, con intervalos de 90 m. También se examina hasta 3 km, con intervalos de 180 m. Estas ventanas permiten distinguir una posible estabilización de la semivarianza a cientos de metros de una estructura más amplia; no son estimaciones previas del rango. Se elimina la ventana de 18 km porque el objetivo de este ejercicio se concentra en la estructura local. No se concluye que la dependencia a distancias mayores sea inexistente.
+
+```{r vg-principal, fig.height=8}
+vg_main <- reusar('variogramas_principales',function()orden(bind_rows(lapply(seq_along(periodos),function(j){
+ d <- transform(base,z=base[[variables[j]]]); e <- residuals(lm(z~X+Y,d))
+ bind_rows(transform(vg_grid(d,res,d$z,cut_local,res),Escala='Local: 1,5 km',Tipo='Original'),
+           transform(vg_grid(d,res,e,cut_local,res),Escala='Local: 1,5 km',Tipo='Sin tendencia'),
+           transform(vg_grid(d,res,d$z,cut_sens,2*res),Escala='Sensibilidad: 3 km',Tipo='Original')) |> mutate(Periodo=periodos[j])
+}))))
+ggplot(vg_main,aes(dist,gamma,color=Tipo))+geom_line(linewidth=.7)+geom_point(aes(size=np))+facet_grid(Periodo~Escala,scales='free')+scale_color_manual(values=c(Original='#287D65','Sin tendencia'='#B46B37'))+labs(title='Semivariogramas empíricos a corta distancia',x='Distancia (km)',y='Semivarianza (pp²)',size='Pares')
+```
+
+```{r vg-relativo}
+vg_rel <- left_join(filter(vg_main,Tipo=='Original'),select(desc,Periodo,Varianza),by='Periodo')
+ggplot(vg_rel,aes(dist,gamma/Varianza,color=Periodo))+geom_hline(yintercept=1,linetype=2,color='grey55')+geom_line(linewidth=.8)+geom_point()+facet_wrap(~Escala,scales='free_x')+scale_color_manual(values=colper)+labs(title='Comparación de la dependencia relativa',x='Distancia (km)',y='Semivarianza / varianza')
+```
+
+## 5.2. Dependencia direccional
+
+Se calculan semivariogramas en cuatro sectores de 45°, medidos desde el norte en sentido horario, hasta 1,5 km. Las diferencias direccionales son exploratorias porque también pueden estar relacionadas con la geometría del dominio y la heterogeneidad de las pérdidas.
+
+```{r direcciones, fig.width=12}
+vd <- reusar('direcciones',function()orden(bind_rows(lapply(seq_along(periodos),function(j)transform(vg_grid(base,res,base[[variables[j]]],cut_local,2*res,TRUE),Periodo=periodos[j])))))
+ggplot(vd,aes(dist,gamma,color=factor(dir)))+geom_line()+geom_point(aes(size=np))+facet_wrap(~Periodo)+labs(title='Semivariogramas direccionales',x='Distancia (km)',y='Semivarianza (pp²)',color='Dirección (°)',size='Pares')
+```
+
+## 5.3. Ajuste de los modelos teóricos
+
+Se comparan pepita pura, esférico, exponencial y gaussiano. Se ajustan mediante mínimos cuadrados ponderados por el número de pares, con meseta total positiva y hasta tres veces la varianza empírica. Se emplea un rango práctico mínimo de 45 m y máximo igual a la ventana ajustada (1,5 km o 3 km). Los rangos cercanos al límite, los ajustes sin componente espacial y las optimizaciones no convergentes se indican explícitamente y no se interpretan como escalas ecológicas. Un rango menor que una celda o un rango próximo al primer intervalo se considera no resuelto.
+
+Para los modelos exponencial y gaussiano el rango práctico equivale a alcanzar el 95% de la meseta parcial; el esférico alcanza su meseta a una distancia finita. Se reporta además la fracción de pepita para comparar los tres periodos sin confundir magnitud de pérdida y dependencia relativa.
+
+```{r ajuste, results='markup', fig.height=7}
+familias <- c('Nug','Sph','Exp','Gau')
+nombres <- c(Nug='Pepita pura',Sph='Esférico',Exp='Exponencial',Gau='Gaussiano')
+factor_r <- c(Nug=NA,Sph=1,Exp=-log(.05),Gau=sqrt(-log(.05)))
+forma <- function(h,r,f){u<-h/r;switch(f,Sph=ifelse(u>=1,1,1.5*u-.5*u^3),Exp=1-exp(-u),Gau=1-exp(-u^2))}
+fit_one <- function(v,s,f,hi=cut_local/1000){
+ v <- filter(v,np>=30,is.finite(gamma)); stopifnot(nrow(v)>=3,s>0)
+ w <- v$np/sum(v$np); h <- v$dist; y <- v$gamma
+ if(f=='Nug'){
+   a <- sum(w*y)
+   return(list(model=gstat::vgm(a,'Nug',0),nug=a,partial=0,range=NA_real_,pr=NA_real_,sse=sum(w*(y-a)^2),status='Referencia',family=f))
+ }
+ lo <- res/2000; fr <- factor_r[f]
+ obj <- function(p){mu<-p[2]*(p[1]+(1-p[1])*forma(h,p[3]/fr,f));sum(w*(y-mu)^2)/s^2}
+ cand <- lapply(hi*c(.12,.4,.8),function(r)optim(c(.3,s,max(lo,r)),obj,method='L-BFGS-B',lower=c(0,s*1e-8,lo),upper=c(1,3*s,hi)))
+ conv <- which(vapply(cand,function(a)a$convergence==0,logical(1)))
+ pool <- if(length(conv))conv else seq_along(cand)
+ a <- cand[[pool[which.min(vapply(cand[pool],function(x)x$value,numeric(1)))]]]; p <- a$par
+ st <- if(a$convergence!=0)'No converge' else if(p[1]>.999)'Sin componente espacial' else if(p[3]>=hi*.99||p[2]>=2.97*s)'Límite / no identificado' else if(p[3]<=res/1000)'Microescala no resuelta' else 'Interior'
+ list(model=gstat::vgm(p[2]*(1-p[1]),f,p[3]/fr,p[2]*p[1]),nug=p[2]*p[1],partial=p[2]*(1-p[1]),range=p[3]/fr,pr=p[3],sse=a$value*s^2,status=st,family=f)
+}
+fit_period <- function(v,s,hi=cut_local/1000) setNames(lapply(familias,function(f)fit_one(v,s,f,hi)),familias)
+fit_window <- function(esc,hi) setNames(lapply(periodos,function(p)fit_period(filter(vg_main,Periodo==p,Escala==esc,Tipo=='Original'),var(base[[variables[p]]]),hi)),periodos)
+fits <- fit_window('Local: 1,5 km',cut_local/1000)
+fits3 <- fit_window('Sensibilidad: 3 km',cut_sens/1000)
+a_tab <- function(fs,ventana) orden(bind_rows(lapply(periodos,function(p)bind_rows(lapply(familias,function(f){
+ a <- fs[[p]][[f]]
+ data.frame(Periodo=p,Ventana_km=ventana,Modelo=nombres[f],Pepita=a$nug,Parcial=a$partial,Meseta=a$nug+a$partial,Pepita_pct=100*a$nug/(a$nug+a$partial),Parametro_km=a$range,Rango_practico_km=a$pr,Error=a$sse,Estado=a$status)
+})))))
+vt <- bind_rows(a_tab(fits,1.5),a_tab(fits3,3))
+tabla(filter(vt,Ventana_km==1.5),'Parámetros del ajuste local',3)
+tabla(filter(vt,Ventana_km==3) |> select(Periodo,Modelo,Rango_practico_km,Meseta,Pepita_pct,Estado),'Sensibilidad del ajuste a 3 km',3)
+curvas <- orden(bind_rows(lapply(periodos,function(p)bind_rows(lapply(familias,function(f)
+ transform(gstat::variogramLine(fits[[p]][[f]]$model,maxdist=cut_local/1000,n=120),Periodo=p,Modelo=nombres[f])
+)))))
+ggplot(curvas,aes(dist,gamma,color=Modelo))+geom_line(linewidth=.75)+geom_point(data=filter(vg_main,Escala=='Local: 1,5 km',Tipo=='Original'),aes(dist,gamma),inherit.aes=FALSE)+facet_wrap(~Periodo)+labs(title='Modelos teóricos a corta distancia',x='Distancia (km)',y='Semivarianza (pp²)')
+```
+
+```{r texto-vg, results='asis',echo=FALSE}
+for(p in periodos){
+ v <- filter(vt,Periodo==p,Ventana_km==1.5); a <- v[which.min(v$Error),]
+ a3 <- filter(vt,Periodo==p,Ventana_km==3,Modelo==a$Modelo)
+ cat(sprintf('**%s.** El menor error de ajuste local corresponde al modelo %s (pepita: %s %% de la meseta; estado: %s). ',p,a$Modelo,fmt(a$Pepita_pct),a$Estado))
+ if(a$Estado=='Interior'){
+   cat(sprintf('Rango práctico: %s m. ',fmt(a$Rango_practico_km*1000,0)))
+   if(nrow(a3)&&a3$Estado=='Interior') cat(sprintf('Con la ventana de 3 km, el mismo modelo estima %s m; esta diferencia permite valorar la estabilidad del rango. ',fmt(a3$Rango_practico_km*1000,0))) else cat('El ajuste a 3 km no respalda un rango interior claramente identificado. ')
+ }else cat('No se interpreta este ajuste como una escala espacial bien identificada. ')
+ cat('La selección predictiva no depende exclusivamente del error de ajuste.\n\n')
+}
+```
+
+# 6. Interpolación y validación espacial
+
+## 6.1. Métodos y diseño de evaluación
+
+Se compara la media de entrenamiento (referencia), vecino más cercano, IDW (potencia 2) y kriging ordinario local con 32 vecinos, para cada una de las cuatro estructuras de semivariograma. Las proporciones son datos de soporte agregado; el kriging se interpreta como reconstrucción lineal de este porcentaje, no como una estimación de probabilidad puntual ni un pronóstico de deforestación. No se recortan valores fuera de 0–100% antes de evaluar.
+
+Se emplean tres folds de bloques espaciales de 900 m (diez celdas por lado). En cada fold se reajustan los variogramas de 1,5 km con **todas** las celdas de entrenamiento. Para comparar los métodos, se seleccionan aleatoriamente hasta 1.500 celdas del conjunto de bloques reservados en cada fold, con semilla fija y exactamente las mismas ubicaciones para los tres periodos y métodos. No se usan sus valores para ajustar ese fold. No se selecciona por presencia de pérdida. La muestra solo limita el costo de comparar interpoladores; las superficies seleccionadas se reconstruyen después en todas las celdas válidas fuera de muestra.
+
+Se prescinde de la triangulación global de Delaunay, de LOOCV exhaustivo y de procesos gaussianos exactos para evitar procesos repetitivos costosos. La partición por bloques no impone una separación mínima entre puntos de entrenamiento y validación. El desempeño describe reconstrucción de bloques omitidos, no extrapolación temporal.
+
+```{r funciones-pred}
+deterministas <- function(tr,te,met=c('Media','Vecino','IDW')){
+ out <- list()
+ if('Media' %in% met) out$Media <- rep(mean(tr$z),nrow(te))
+ if(any(c('Vecino','IDW') %in% met)){
+   nn <- FNN::get.knnx(xy(tr),xy(te),k=min(nvec,nrow(tr)))
+   vv <- matrix(tr$z[nn$nn.index],nrow=nrow(te))
+   if('Vecino' %in% met) out$Vecino <- vv[,1]
+   if('IDW' %in% met){w<-1/pmax(nn$nn.dist,1e-10)^2;out$IDW<-rowSums(w*vv)/rowSums(w)}
+ }
+ out
+}
+okpred <- function(tr,te,a){
+ if(a$family=='Nug'||a$partial<=1e-10){
+   nn<-FNN::get.knnx(xy(tr),xy(te),k=min(nvec,nrow(tr)))
+   return(list(mu=rowMeans(matrix(tr$z[nn$nn.index],nrow=nrow(te))),var=rep(a$nug*(1+1/ncol(nn$nn.index)),nrow(te)),n_av=0L))
+ }
+ n_av <- 0L
+ p <- tryCatch(withCallingHandlers(gstat::krige(z~1,locations=~X+Y,data=tr,newdata=te,model=a$model,nmax=nvec,debug.level=0),warning=function(w){n_av<<-n_av+1L;invokeRestart('muffleWarning')}),error=function(e){n_av<<-n_av+1L;NULL})
+ if(is.null(p))return(list(mu=rep(NA_real_,nrow(te)),var=rep(NA_real_,nrow(te)),n_av=n_av))
+ list(mu=p$var1.pred,var=ifelse(p$var1.var>=-1e-8,pmax(p$var1.var,0),NA_real_),n_av=n_av)
+}
+base$block <- paste(floor(base$x/bloque),floor(base$y/bloque),sep=':')
+bl <- sort(unique(base$block)); stopifnot(length(bl)>=nfold)
+set.seed(2026)
+fm <- setNames(sample(rep(seq_len(nfold),length.out=length(bl))),bl)
+base$fold <- unname(fm[base$block])
+set.seed(2027)
+validar <- lapply(seq_len(nfold),function(k){i<-which(base$fold==k);i[sample.int(length(i),min(max_valid,length(i)))]})
+```
+
+```{r folds, results='markup'}
+tabla(data.frame(Fold=seq_len(nfold),Bloques=sapply(seq_len(nfold),function(k)sum(fm==k)),Celdas_entrenamiento=sapply(seq_len(nfold),function(k)sum(base$fold!=k)),Celdas_reservadas=sapply(seq_len(nfold),function(k)sum(base$fold==k)),Evaluacion=sapply(validar,length)),'Distribución de los bloques y las celdas')
+```
+
+```{r validacion}
+validacion <- reusar('validacion',function(){
+ registros <- list(); ajustes <- setNames(vector('list',length(periodos)),periodos)
+ for(p in periodos){
+   d <- transform(base,z=base[[variables[p]]])
+   ajustes[[p]] <- vector('list',nfold)
+   for(k in seq_len(nfold)){
+     tr <- d[d$fold!=k,]; te <- d[validar[[k]],]
+     if(var(tr$z)<=0) stop('Fold sin variación: revise distribución de pérdida.')
+     fs <- fit_period(vg_grid(tr,res,tr$z,cut_local,res),var(tr$z))
+     ajustes[[p]][[k]] <- fs
+     ds <- deterministas(tr,te)
+     a <- bind_rows(lapply(names(ds),function(n)data.frame(Modelo=n,Pred=ds[[n]],Var=NA_real_,Avisos=0L)))
+     b <- bind_rows(lapply(familias,function(f){ap<-okpred(tr,te,fs[[f]]);data.frame(Modelo=paste('OK',f),Pred=ap$mu,Var=ap$var,Avisos=ap$n_av)}))
+     registros[[length(registros)+1L]] <- transform(bind_rows(a,b),cell=rep(te$cell,length(ds)+length(familias)),Obs=rep(te$z,length(ds)+length(familias)),Fold=k,Periodo=p)
+   }
+ }
+ list(cv=orden(bind_rows(registros)),ajustes=ajustes)
+},extra=list(base$fold,validar))
+cv <- validacion$cv
+```
+
+## 6.2. Métricas y selección de modelos
+
+Se reportan RMSE, MAE, sesgo, R² predictivo (respecto de la media de entrenamiento del fold), RMSE de celdas positivas y predicciones inválidas. Un R² predictivo negativo indica desempeño inferior a la referencia. Se calcula la cobertura de cada método; para la selección se requiere al menos 95% de predicciones finitas. La comparación se hace sobre las ubicaciones comunes a los modelos elegibles de cada periodo. No se selecciona un método si esa intersección cubre menos de 90% de la muestra. Un kriging con rango no identificado puede generar predicciones, pero sus parámetros no se interpretan como estructura ecológica.
+
+```{r metricas, results='markup'}
+cv$Pred[!is.finite(cv$Pred)] <- NA_real_
+cobertura <- cv |> group_by(Periodo,Modelo) |> summarise(Cobertura=100*mean(is.finite(Pred)),.groups='drop')
+elegibles <- filter(cobertura,Cobertura>=95)
+comun <- semi_join(cv,elegibles,by=c('Periodo','Modelo')) |> group_by(Periodo,cell) |> summarise(ok=all(is.finite(Pred)),.groups='drop') |> filter(ok)
+ccv <- inner_join(semi_join(cv,elegibles,by=c('Periodo','Modelo')),comun,by=c('Periodo','cell'))
+ref <- filter(ccv,Modelo=='Media') |> select(Periodo,cell,Ref=Pred)
+ccv <- left_join(ccv,ref,by=c('Periodo','cell'))
+metricas <- function(d){
+ d |> group_by(Periodo,Modelo) |> summarise(N=n(),N_positivas=sum(Obs>0),RMSE=sqrt(mean((Pred-Obs)^2)),MAE=mean(abs(Pred-Obs)),Sesgo=mean(Pred-Obs),R2_pred=if(sum((Ref-Obs)^2)>0)1-sum((Pred-Obs)^2)/sum((Ref-Obs)^2) else NA_real_,RMSE_positivas=if(any(Obs>0))sqrt(mean((Pred[Obs>0]-Obs[Obs>0])^2)) else NA_real_,Fuera_pct=100*mean(Pred<0|Pred>100),.groups='drop')
+}
+met <- metricas(ccv) |> left_join(cobertura,by=c('Periodo','Modelo')) |> mutate(Comun_pct=100*N/sum(lengths(validar)))
+tabla(met,'Desempeño en ubicaciones comunes de validación',3)
+tabla(cobertura,'Cobertura individual de predicciones (%)',2)
+mejor <- met |> filter(Comun_pct>=90,is.finite(RMSE)) |> group_by(Periodo) |> slice_min(RMSE,n=1,with_ties=FALSE) |> ungroup()
+mejor_ok <- met |> filter(startsWith(Modelo,'OK '),Comun_pct>=90,is.finite(RMSE)) |> group_by(Periodo) |> slice_min(RMSE,n=1,with_ties=FALSE) |> ungroup()
+tabla(mejor,'Método con menor RMSE entre los elegibles',3)
+```
+
+```{r graf-metricas,fig.height=6}
+ggplot(met,aes(reorder(Modelo,RMSE),RMSE,fill=Periodo))+geom_col(position='dodge')+coord_flip()+scale_fill_manual(values=colper)+labs(title='Error de reconstrucción espacial',x=NULL,y='RMSE (puntos porcentuales)')
+```
+
+# 7. Reconstrucción espacial e incertidumbre
+
+## 7.1. Superficies de kriging seleccionado
+
+Una vez comparados los modelos, se reconstruye únicamente el kriging seleccionado de cada periodo (incluido el acumulado), utilizando el modelo ajustado en el entrenamiento de cada fold y prediciendo en todas sus celdas reservadas. Se reutilizan los ajustes ya calculados y las predicciones de la muestra para evitar repetir trabajos. La superficie resultante tiene resolución de 90 m y ninguna celda es predicha con su propio valor observado como dato de entrenamiento. La selección de familia utilizó los mismos folds, de modo que estas métricas no constituyen una validación independiente de la selección. Se mantienen valores físicamente inválidos sin truncar; si aparecen, son una limitación del modelo y se informan.
+
+```{r mapas-cv, fig.width=12}
+mapcv <- reusar('mapas_seleccionados',function(){
+ if(!nrow(mejor_ok)) return(data.frame())
+ orden(bind_rows(lapply(seq_len(nrow(mejor_ok)),function(i){
+ p <- as.character(mejor_ok$Periodo[i]); mod <- mejor_ok$Modelo[i]; f <- sub('OK ','',mod)
+ d <- transform(base,z=base[[variables[p]]])
+ bind_rows(lapply(seq_len(nfold),function(k){
+   tr <- d[d$fold!=k,]; te <- d[d$fold==k,]
+   prev <- filter(cv,Periodo==p,Modelo==mod,Fold==k)
+   z <- match(te$cell,prev$cell); falta <- which(is.na(z))
+   pred <- prev$Pred[z]; vv <- prev$Var[z]
+   if(length(falta)){
+     ap <- okpred(tr,te[falta,],validacion$ajustes[[p]][[k]][[f]])
+     pred[falta] <- ap$mu; vv[falta] <- ap$var
+   }
+   data.frame(Periodo=p,Modelo=mod,cell=te$cell,x=te$x,y=te$y,Fold=k,Obs=te$z,Pred=pred,Var=vv,Ref=mean(tr$z))
+ }))
+ })))
+},extra=mejor_ok)
+if(nrow(mapcv)){
+ # Escala común y centrada en cero: los negativos se visualizan en azul.
+ print(mapa(mapcv,'Pred','Reconstrucción fuera de muestra: kriging seleccionado','Pérdida (%)',div=any(mapcv$Pred<0,na.rm=TRUE)))
+}
+```
+
+```{r errores, results='markup',fig.width=12}
+if(nrow(mapcv)){
+ mapcv$Error <- mapcv$Pred-mapcv$Obs
+ mapcv$DE <- sqrt(mapcv$Var)
+ resumen_full <- mapcv |> group_by(Periodo,Modelo) |> summarise(Celdas=n(),Cobertura=100*mean(is.finite(Pred)),Fuera_pct=if(any(is.finite(Pred)))100*mean(Pred[is.finite(Pred)]<0|Pred[is.finite(Pred)]>100) else NA_real_,.groups='drop')
+ tabla(resumen_full,'Cobertura y predicciones fuera del dominio físico',3) |> print()
+ mfull <- metricas(filter(mapcv,is.finite(Pred)))
+ print(tabla(mfull,'Desempeño descriptivo en todas las celdas reconstruidas',3))
+ print(mapa(mapcv,'Error','Error espacial de reconstrucción','Predicho − observado (pp)',TRUE))
+}
+```
+
+## 7.2. Incertidumbre de kriging
+
+La desviación estándar de kriging representa la incertidumbre condicional a la estructura de covarianza ajustada y a la configuración de vecinos. No incorpora toda la incertidumbre de los parámetros ni representa directamente una probabilidad de pérdida. Se examina la cobertura empírica de los intervalos gaussianos nominales del 95%; para datos con ceros y proporciones acotadas, esta aproximación no garantiza intervalos calibrados.
+
+```{r incertidumbre, results='markup', fig.width=12}
+if(nrow(mapcv)&&any(is.finite(mapcv$DE))){
+ print(mapa(mapcv,'DE','Incertidumbre condicional del kriging','DE (pp)'))
+ cal <- mapcv |> filter(is.finite(DE),is.finite(Pred)) |> group_by(Periodo,Modelo) |> summarise(N=n(),Cobertura95=100*mean(abs(Obs-Pred)<=1.96*DE),Amplitud_media=mean(3.92*DE),.groups='drop')
+ print(tabla(cal,'Cobertura empírica de intervalos gaussianos nominales del 95%',2))
+}
+```
+
+# 8. Comparación multitemporal y respuesta a la investigación
+
+## 8.1. Cambio observado
+
+```{r cambio}
+cam <- transform(base,Periodo='2010–2015 menos 2004–2009',Cambio=p2-p1)
+mapa(cam,'Cambio','Cambio observado de la pérdida por celda','Cambio (pp)',TRUE)
+```
+
+El mapa describe diferencias en proporción de pérdida entre ventanas de igual duración. No representa recuperación forestal: una disminución puede reflejar que la pérdida ocurrió antes de la segunda ventana. La superficie acumulada integra esa historia sin confundirla con un cambio de signo.
+
+## 8.2. Respuesta integrada
+
+```{r respuesta, results='asis',echo=FALSE}
+for(p in c(periodos[3],periodos[1:2])){
+ d <- filter(desc,Periodo==p)
+ v <- filter(vg_main,Periodo==p,Escala=='Local: 1,5 km',Tipo=='Original') |> arrange(dist)
+ cat(sprintf('**%s.** Se registran %s ha de pérdida. La semivarianza del primer intervalo (%s m) equivale al %s %% de la varianza empírica. ',p,fmt(d$Perdida_ha),fmt(v$dist[1]*1000,0),fmt(100*v$gamma[1]/d$Varianza)))
+ if(v$gamma[1]<d$Varianza)cat('Este resultado es compatible con similitud espacial a distancias cortas respecto de la variación global. ') else cat('El primer intervalo no evidencia una reducción de semivarianza respecto de la variación global. ')
+ m <- filter(mejor,Periodo==p)
+ if(nrow(m)) cat(sprintf('El método con menor RMSE de validación es %s (%s pp; R² predictivo %s). ',m$Modelo,fmt(m$RMSE),fmt(m$R2_pred,3)))
+ k <- filter(mejor_ok,Periodo==p)
+ if(nrow(k)){
+   f <- sub('OK ','',k$Modelo); a <- fits[[p]][[f]]
+   cat(sprintf('El kriging seleccionado utiliza %s; el ajuste con todos los datos se clasifica como %s. ',nombres[f],a$status))
+   if(a$status=='Interior')cat(sprintf('Su rango práctico local es %s m y su fracción de pepita %s %%. ',fmt(a$pr*1000,0),fmt(100*a$nug/(a$nug+a$partial))))
+   else cat('No se sostiene un rango espacial bien identificado para este ajuste. ')
+   if(is.finite(k$R2_pred)&&k$R2_pred>0)cat('El kriging supera la media de entrenamiento en las ubicaciones evaluadas. ') else cat('El kriging no demuestra una mejora frente a la media de entrenamiento. ')
+ }else cat('Ningún kriging cumple el criterio de cobertura de validación. ')
+ cat('\n\n')
+}
+cat(sprintf('**Continuidad temporal.** La distancia mediana a pérdida previa es %s m para celdas con pérdida posterior y %s m para celdas sin ella. ',fmt(median(base$dist_previa[base$p2>0]),1),fmt(median(base$dist_previa[base$p2==0]),1)))
+cat('La comparación temporal complementa, y no sustituye, el semivariograma acumulado. La interpretación de proximidad debe considerar la extensión disponible de cada banda y no se atribuye a un mecanismo causal.\n\n')
+```
+
+## 8.3. Alcances y limitaciones
+
+El periodo acumulado responde por la estructura de las pérdidas durante toda la ventana de estudio. Los dos subperiodos permiten describir diferencias antes y después de la declaratoria sin asumir que son independientes ni atribuir los cambios al DRMI. El análisis de proximidad incorpora explícitamente la historia de pérdida que un semivariograma univariado del segundo periodo no contiene.
+
+La estructura espacial puede variar con el soporte, la magnitud de pérdida, la dirección, el dominio y la ventana de distancias. Un rango que cambia sustancialmente al ampliar la ventana de 1,5 a 3 km requiere cautela; no se fuerza una meseta ni se considera identificado un parámetro situado en un límite. El kriging ordinario no es un proceso de deforestación ni sustituye un modelo espacio-temporal condicionado al bosque inicial. Los resultados se refieren a proporciones a 90 m y no permiten inferir por debajo de ese soporte.
+
+Se prioriza el análisis exhaustivo de semivariogramas sobre todas las celdas y la reconstrucción local seleccionada; la comparación de interpoladores utiliza una muestra de validación común y fija como compromiso computacional.
+
+
+

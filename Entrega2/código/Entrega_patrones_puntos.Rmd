@@ -1,0 +1,1029 @@
+---
+title: "Entrega – Análisis de patrones de puntos"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+<style>
+body, body *, pre, code, kbd, samp, .hljs, .MathJax { font-family: "Times New Roman", Times, serif !important; }
+</style>
+
+# Entrega
+
+## 1. PATRONES DE PUNTOS
+
+**Pregunta de análisis:** ¿Cómo se distribuyen espacialmente los eventos de pérdida de cobertura arbórea registrados entre 2004 y 2024 en el DRMI Bahía de Cispatá, La Balsa y Tinajones, y a qué escalas se concentran?
+
+Cada punto representa la localización de un polígono de pérdida de cobertura arbórea de Global Forest Watch. El análisis considera la frecuencia de eventos, no necesariamente la superficie afectada ni la pérdida permanente de bosque.
+
+```{r seccion_2, include=FALSE}
+knitr::opts_chunk$set(message=FALSE, fig.width=10, fig.height=6, dpi=150)
+
+library(sf)
+library(ggplot2)
+library(showtext)
+library(spatstat.geom)
+library(spatstat.explore)
+library(alphahull)
+library(reticulate)
+library(jsonlite)
+library(tidyr)
+library(dbscan)
+library(randomcoloR)
+library(dplyr)
+
+font_add("Times New Roman", "C:/Windows/Fonts/times.ttf")
+showtext_auto()
+
+ruta_shapes <- "C:/Users/Usuario/Desktop/Maestría 2026/Análisis Geoespacial/Entrega2/Datos/Shapes"
+puntos <- st_read(file.path(ruta_shapes, "Deforestacion_GFW_patronesPuntos.shp"), quiet=TRUE)
+limite <- st_read(file.path(ruta_shapes, "Limite", "runap_id_pnn_03100001.shp"), quiet=TRUE)
+
+stopifnot(!is.na(st_crs(puntos)), !st_is_longlat(puntos), st_crs(puntos)$units_gdal == "metre")
+limite <- st_transform(limite, st_crs(puntos))
+limite <- st_sf(geometry=st_union(st_make_valid(st_geometry(limite))))
+stopifnot(all(lengths(st_intersects(puntos, limite)) > 0))
+st_crs(puntos)
+st_crs(limite)
+```
+
+## 1.1. EXPLORACIÓN INICIAL DE LOS DATOS
+
+```{r seccion_3}
+knitr::kable(data.frame(
+  Indicador=c("Número de puntos", "Superficie registrada (ha)", "Área mediana por evento (ha)"),
+  Valor=c(nrow(puntos), sum(puntos$Area_ha, na.rm=TRUE), median(puntos$Area_ha, na.rm=TRUE))
+), digits=2)
+
+ggplot() +
+  geom_sf(data = limite, fill = "gray95", color = "gray30", linewidth = 0.5) +
+  geom_sf(data = puntos, color = "darkred", size = 0.6, alpha = 0.6) +
+  coord_sf(crs = st_crs(puntos), datum = st_crs(puntos)) +
+  labs(
+    title = "Distribución espacial de alertas de deforestación",
+    subtitle = "DRMI Bahía de Cispatá, la Balsa, Tinajones y Sectores Aledaños del Delta Estuarino del Río Sinú",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9)
+  )
+```
+
+**Interpretación.** Los `r nrow(puntos)` eventos representan una superficie registrada de `r round(sum(puntos$Area_ha, na.rm=TRUE),2)` ha. La distribución muestra concentraciones de puntos y sectores con menor presencia de pérdidas. La frecuencia de eventos no equivale directamente a la magnitud de la superficie afectada, porque los polígonos tienen tamaños diferentes.
+
+## 1.2. ANÁLISIS DE CONCENTRACIÓN ESPACIAL MEDIANTE CUADRÍCULAS  (Regular grids / hex-binning)
+
+```{r seccion_4}
+hexagonos <- st_make_grid(limite, cellsize = 1000, square = FALSE)
+
+hexagonos <- st_sf(geometry = hexagonos)
+hexagonos <- st_intersection(hexagonos, limite)
+
+hexagonos$n_puntos <- lengths(st_intersects(hexagonos, puntos))
+
+ggplot() +
+  geom_sf(data = hexagonos, aes(fill = n_puntos), color = "white", linewidth = 0.2) +
+  geom_sf(data = limite, fill = NA, color = "gray20", linewidth = 0.5) +
+  scale_fill_gradient(
+    low = "white",
+    high = "darkred",
+    name = "Número de puntos"
+  ) +
+  labs(
+    title = "Concentración espacial de alertas de deforestación",
+    subtitle = "Distribución por cuadrículas hexagonales de 1 km",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  coord_sf(crs = st_crs(puntos), datum = st_crs(puntos)) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11)
+  )
+```
+
+**Interpretación.** El hexágono con mayor concentración contiene `r max(hexagonos$n_puntos)` eventos y `r round(100*mean(hexagonos$n_puntos==0),1)` % de los hexágonos no contiene puntos. Esto permite distinguir sectores con acumulación de pérdidas de otros con poca o ninguna pérdida registrada. Los conteos de hexágonos recortados en el límite deben interpretarse considerando su menor superficie.
+
+## 1.3. CENTROGRAFÍA
+
+```{r seccion_5}
+coordenadas <- st_coordinates(puntos)
+
+centro_medio <- colMeans(coordenadas)
+
+centro <- st_point(centro_medio) |>
+  st_sfc(crs = st_crs(puntos)) |>
+  st_sf()
+
+ggplot() +
+  geom_sf(data = limite, fill = "gray95", color = "gray30") +
+  geom_sf(data = puntos, color = "darkred", size = 0.5, alpha = 0.4) +
+  geom_sf(data = centro, color = "blue", size = 4,shape = 8) +
+  coord_sf(crs = st_crs(puntos), datum = st_crs(puntos)) +
+  labs(
+    title = "Centro medio de las alertas de deforestación",
+    subtitle = "DRMI Bahía de Cispatá y sectores aledaños",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    
+  )
+
+distancia_estandar <- sqrt(
+  mean((coordenadas[,1] - centro_medio[1])^2 +
+         (coordenadas[,2] - centro_medio[2])^2)
+)
+
+circulo <- st_buffer(centro, distancia_estandar)
+
+ggplot() +
+  geom_sf(data = limite, fill = "gray95", color = "gray30", linewidth = 0.5) +
+  geom_sf(data = puntos, color = "darkred", size = 0.5, alpha = 0.4) +
+  geom_sf(data = circulo, fill = NA, color = "black",
+          linewidth = 0.7, linetype = "dashed") +
+  geom_sf(data = centro, color = "blue",
+          size = 4, shape = 8,stroke = 1) +
+  annotate(
+    "text",
+    x = centro_medio[1] + distancia_estandar * 0.55,
+    y = centro_medio[2] + distancia_estandar * 0.55,
+    label = paste0("Radio = ", round(distancia_estandar / 1000, 2), " km"),
+    family = "Times New Roman",
+    size = 3.5,
+    hjust = 0
+  ) +
+  coord_sf(crs = st_crs(puntos), datum = st_crs(puntos)) +
+  labs(
+    title = "Distancia estándar de las alertas de deforestación",
+    subtitle = "DRMI Bahía de Cispatá y sectores aledaños",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9)
+  )
+
+matriz_cov <- cov(coordenadas)
+
+elipse_eigen <- eigen(matriz_cov)
+
+semiejes <- sqrt(elipse_eigen$values)
+
+angulo <- seq(0, 2*pi, length.out = 361)
+
+circulo_unitario <- rbind(cos(angulo), sin(angulo))
+
+coordenadas_elipse <- t(
+  sweep(
+    elipse_eigen$vectors %*% diag(semiejes) %*% circulo_unitario,
+    1, centro_medio, "+"
+  )
+)
+
+elipse <- st_sfc(
+  st_polygon(list(coordenadas_elipse)),
+  crs = st_crs(puntos)
+)
+
+elipse <- st_sf(geometry = elipse)
+
+extremo_mayor <- centro_medio + elipse_eigen$vectors[,1] * semiejes[1]
+extremo_menor <- centro_medio + elipse_eigen$vectors[,2] * semiejes[2]
+
+ggplot() +
+  geom_sf(data = limite, fill = "gray95", color = "gray30", linewidth = 0.5) +
+  geom_sf(data = puntos, color = "darkred", size = 0.5, alpha = 0.4) +
+  geom_sf(data = elipse, fill = NA, color = "magenta3",
+          linewidth = 0.9, linetype = "dashed") +
+  
+  annotate("segment",
+           x = centro_medio[1], y = centro_medio[2],
+           xend = extremo_mayor[1], yend = extremo_mayor[2],
+           color = "magenta3", linewidth = 0.8) +
+  annotate("segment",
+           x = centro_medio[1], y = centro_medio[2],
+           xend = extremo_menor[1], yend = extremo_menor[2],
+           color = "magenta3", linewidth = 0.8) +
+  
+  annotate("text",
+           x = centro_medio[1] + 1.08 * (extremo_mayor[1] - centro_medio[1]),
+           y = centro_medio[2] + 1.08 * (extremo_mayor[2] - centro_medio[2]),
+           label = paste0(round(semiejes[1] / 1000, 2), " km"),
+           family = "Times New Roman", size = 3.5) +
+  annotate("text",
+           x = centro_medio[1] + 1.08 * (extremo_menor[1] - centro_medio[1]),
+           y = centro_medio[2] + 1.08 * (extremo_menor[2] - centro_medio[2]),
+           label = paste0(round(semiejes[2] / 1000, 2), " km"),
+           family = "Times New Roman", size = 3.5) +
+  
+  geom_sf(data = centro, color = "blue",
+          size = 4, shape = 3, stroke = 1) +
+  
+  coord_sf(crs = st_crs(puntos), datum = st_crs(puntos)) +
+  labs(
+    title = "Elipse de desviación estándar de las alertas de deforestación",
+    subtitle = "DRMI Bahía de Cispatá y sectores aledaños",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9)
+  )
+```
+
+**Interpretación.** La distancia estándar es de `r round(distancia_estandar/1000,2)` km y describe la dispersión global respecto al centro medio. Los semiejes de la elipse son de `r round(semiejes[1]/1000,2)` y `r round(semiejes[2]/1000,2)` km, con una relación de `r round(semiejes[1]/semiejes[2],2)` entre ambos. El eje mayor tiene una orientación axial de `r round((atan2(elipse_eigen$vectors[1,1],elipse_eigen$vectors[2,1])*180/pi) %% 180,1)`° respecto al norte. Esta geometría resume la dirección de dispersión de los eventos, pero no demuestra una dirección de avance temporal de la deforestación.
+
+## 1.4. KERNEL DENSITY ESTIMATION (KDE)
+
+```{r seccion_6}
+ventana <- as.owin(limite)
+coordenadas <- st_coordinates(puntos)
+patron <- as.ppp(coordenadas, W = ventana)
+
+sigma_optimo <- bw.diggle(patron)
+
+sigma_pequeno <- sigma_optimo / 2
+sigma_mediano <- sigma_optimo
+sigma_grande <- sigma_optimo * 2
+
+kde_pequeno <- density(patron, sigma = sigma_pequeno)
+kde_mediano <- density(patron, sigma = sigma_mediano)
+kde_grande <- density(patron, sigma = sigma_grande)
+kde_500 <- density(patron, sigma = 500)
+
+df_pequeno <- as.data.frame(kde_pequeno)
+df_mediano <- as.data.frame(kde_mediano)
+df_grande <- as.data.frame(kde_grande)
+df_500 <- as.data.frame(kde_500)
+
+df_pequeno$escenario <- paste0("Pequeño (", round(sigma_pequeno, 2), " m)")
+df_mediano$escenario <- paste0("Mediano (", round(sigma_mediano, 2), " m)")
+df_grande$escenario <- paste0("Grande (", round(sigma_grande, 2), " m)")
+df_500$escenario <- "500 m"
+
+kde_comparacion <- rbind(
+  df_pequeno, df_mediano, df_grande, df_500
+)
+
+kde_comparacion$value <- pmax(kde_comparacion$value, 0) * 1e6
+
+kde_comparacion$escenario <- factor(
+  kde_comparacion$escenario,
+  levels = c(
+    paste0("Pequeño (", round(sigma_pequeno, 2), " m)"),
+    paste0("Mediano (", round(sigma_mediano, 2), " m)"),
+    paste0("Grande (", round(sigma_grande, 2), " m)"),
+    "500 m"
+  )
+)
+
+densidad_maxima <- max(kde_comparacion$value, na.rm = TRUE)
+
+ggplot() +
+  geom_raster(
+    data = kde_comparacion,
+    aes(x = x, y = y, fill = value)
+  ) +
+  geom_sf(
+    data = limite,
+    fill = NA,
+    color = "gray20",
+    linewidth = 0.4
+  ) +
+  facet_wrap(~escenario, ncol = 2) +
+  scale_fill_viridis_c(
+    name = "Densidad\n(puntos/km²)",
+    limits = c(0, densidad_maxima)
+  ) +
+  coord_sf(
+    crs = st_crs(puntos),
+    datum = st_crs(puntos)
+  ) +
+  labs(
+    title = "Densidad espacial de alertas de deforestación",
+    subtitle = "Comparación de cuatro anchos de banda mediante KDE",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    strip.text = element_text(size = 10, face = "bold"),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9)
+  )
+
+ggplot() +
+  geom_raster(
+    data = df_mediano,
+    aes(x = x, y = y, fill = pmax(value, 0) * 1e6)
+  ) +
+  geom_sf(
+    data = limite,
+    fill = NA,
+    color = "gray20",
+    linewidth = 0.4
+  ) +
+  scale_fill_viridis_c(
+    name = "Densidad\n(puntos/km²)"
+  ) +
+  coord_sf(
+    crs = st_crs(puntos),
+    datum = st_crs(puntos)
+  ) +
+  labs(
+    title = "Densidad espacial de alertas de deforestación",
+    subtitle = paste0("KDE - Sigma óptimo: ", round(sigma_optimo, 2), " m"),
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9)
+  )
+```
+
+**Interpretación.** El ancho de banda de referencia es de `r round(as.numeric(sigma_optimo),2)` m. Los anchos pequeños permiten distinguir concentraciones locales, mientras que 500 m integra focos próximos en superficies más amplias. La intensidad estimada con el ancho de referencia alcanza `r round(max(df_mediano$value,na.rm=TRUE)*1e6,1)` puntos/km². Las zonas de mayor intensidad representan concentraciones de eventos registrados, no probabilidades futuras de pérdida ni hectáreas deforestadas.
+
+## 1.5. Extent – Extensión espacial del patrón de puntos
+
+## 1.5.1. Convex Hull – Envolvente convexa
+
+```{r seccion_8}
+envolvente_convexa <- st_convex_hull(st_union(puntos))
+
+envolvente_convexa <- st_sf(
+  geometry = envolvente_convexa
+)
+
+area_convexa_ha <- as.numeric(st_area(envolvente_convexa)) / 10000
+
+ggplot() +
+  geom_sf(
+    data = limite,
+    fill = "gray95",
+    color = "gray30",
+    linewidth = 0.5
+  ) +
+  geom_sf(
+    data = envolvente_convexa,
+    fill = "gold",
+    color = "darkorange3",
+    alpha = 0.25,
+    linewidth = 0.9
+  ) +
+  geom_sf(
+    data = puntos,
+    color = "darkred",
+    size = 0.5,
+    alpha = 0.5
+  ) +
+  coord_sf(
+    crs = st_crs(puntos),
+    datum = st_crs(puntos)
+  ) +
+  labs(
+    title = "Envolvente convexa de las alertas de deforestación",
+    subtitle = paste0(
+      "Extensión espacial: ",
+      round(area_convexa_ha, 2), " ha"
+    ),
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9)
+  )
+```
+
+**Interpretación.** La envolvente convexa abarca `r round(area_convexa_ha,2)` ha. Esta extensión incluye espacios intermedios sin registros, por lo que no corresponde a la superficie efectivamente deforestada.
+
+## 1.5.2. ALPHA SHAPE – ENVOLVENTE ALFA
+
+```{r seccion_9, include=FALSE}
+
+coordenadas <- st_coordinates(puntos)
+
+coordenadas_json <- jsonlite::toJSON(
+  unname(coordenadas),
+  auto_unbox = FALSE
+)
+
+codigo_python <- paste0("
+import numpy as np
+from libpysal import cg
+
+coordinates = np.array(", coordenadas_json, ", dtype=float)
+
+print('Dimensiones:', coordinates.shape)
+
+alpha_shape, alpha, circles = cg.alpha_shape_auto(
+    coordinates,
+    return_circles=True
+)
+
+alpha_wkt = alpha_shape.wkt
+
+print('Alpha:', alpha)
+print('Número de círculos:', len(circles))
+")
+
+invisible(py_run_string(codigo_python))
+
+alpha_wkt <- py_eval("alpha_shape.wkt")
+
+envolvente_alfa <- st_as_sfc(
+  alpha_wkt,
+  crs = st_crs(puntos)
+)
+
+envolvente_alfa <- st_sf(geometry = envolvente_alfa)
+
+area_alfa_ha <- as.numeric(st_area(envolvente_alfa)) / 10000
+
+area_alfa_ha
+```
+
+**Interpretación.** La envolvente alfa delimita una extensión de `r round(area_alfa_ha,2)` ha, siguiendo más estrechamente la geometría del patrón.
+
+## 1.5.3. COMPARACIÓN DE ENVOLVENTES
+
+```{r seccion_10}
+data.frame(
+  Envolvente = c("Convexa", "Alfa"),
+  Area_ha = c(area_convexa_ha, area_alfa_ha)
+)
+
+ggplot() +
+  geom_sf(
+    data = envolvente_convexa,
+    aes(color = "Envolvente convexa"),
+    fill = NA,
+    linewidth = 0.8,
+    linetype = "dashed"
+  ) +
+  geom_sf(
+    data = envolvente_alfa,
+    aes(color = "Envolvente alfa"),
+    fill = "green",
+    alpha = 0.20,
+    linewidth = 0.8
+  ) +
+  geom_sf(
+    data = puntos,
+    color = "black",
+    size = 0.5,
+    alpha = 0.7
+  ) +
+  scale_color_manual(
+    name = "Elementos del patrón",
+    values = c(
+      "Envolvente convexa" = "blue",
+      "Envolvente alfa" = "darkgreen"
+    )
+  ) +
+  labs(
+    title = "Envolventes convexa y alfa del patrón de puntos",
+    subtitle = "Distribución espacial de alertas de deforestación",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = "Fuente: Global Forest Watch"
+  ) +
+  coord_sf(
+    crs = st_crs(puntos),
+    datum = st_crs(puntos)
+  ) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    plot.caption = element_text(size = 9),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 10),
+    legend.text = element_text(size = 9)
+  )
+```
+
+**Interpretación.** La envolvente alfa reduce la extensión delimitada en `r round(100*(1-area_alfa_ha/area_convexa_ha),1)` % respecto a la convexa. La diferencia muestra cuánto espacio intermedio se incorpora al representar el patrón mediante un único contorno convexo. Ninguna envolvente mide el área real de pérdida.
+
+## 1.6. ALEATORIEDAD ESPACIAL (CSR)
+
+```{r seccion_11}
+
+area_ventana <- area.owin(ventana) / 1e6
+
+intensidad <- npoints(patron) / area_ventana
+
+intensidad_m2 <- intensidad / 1e6
+
+set.seed(123)
+
+patron_aleatorio <- rpoispp(
+  lambda = intensidad_m2,
+  win = ventana
+)
+
+n_observados <- npoints(patron)
+n_simulados <- npoints(patron_aleatorio)
+
+par(
+  mfrow = c(1, 2),
+  mar = c(3.5, 4, 3.5, 1),
+  oma = c(3, 0, 4, 0),
+  family = "Times New Roman"
+)
+
+plot(
+  patron,
+  main = "",
+  pch = 16,
+  cols = "#800020",
+  cex = 0.45,
+  axes = TRUE,
+  box = FALSE
+)
+
+title(
+  main = "Patrón observado",
+  sub = paste(n_observados, "puntos"),
+  font.main = 2,
+  cex.main = 1.2,
+  cex.sub = 0.9
+)
+
+plot(
+  patron_aleatorio,
+  main = "",
+  pch = 16,
+  cols = "#800020",
+  cex = 0.45,
+  axes = TRUE,
+  box = FALSE
+)
+
+title(
+  main = "Patrón aleatorio simulado",
+  sub = paste(n_simulados, "puntos"),
+  font.main = 2,
+  cex.main = 1.2,
+  cex.sub = 0.9
+)
+
+mtext(
+  "Comparación de la distribución espacial de puntos",
+  outer = TRUE,
+  side = 3,
+  line = 1.5,
+  font = 2,
+  cex = 1.3
+)
+
+mtext(
+  paste0(
+    "Área de estudio: ", round(area_ventana, 2), " km²",
+    "  |  Intensidad: ", round(intensidad, 2), " puntos/km²"
+  ),
+  outer = TRUE,
+  side = 1,
+  line = 1,
+  cex = 0.9
+)
+
+par(mfrow = c(1, 1))
+
+```
+
+**Interpretación.** La intensidad media es de `r round(intensidad,2)` puntos/km². El patrón observado presenta concentraciones más marcadas que la referencia homogénea, con espacios relativamente vacíos entre ellas. Esta comparación visual motiva las pruebas posteriores; por sí sola no constituye una prueba estadística.
+
+## 1.6.1. Estadística de cuadrantes
+
+```{r seccion_13}
+cuadrantes <- st_make_grid(limite, n = c(5, 5)) |>
+  st_sf() |>
+  st_intersection(limite)
+
+cuadrantes$n_puntos <- lengths(st_intersects(cuadrantes, puntos))
+
+ggplot() +
+  geom_sf(data = cuadrantes, aes(fill = n_puntos),
+          color = "gray50", linewidth = 0.4) +
+  geom_sf(data = limite, fill = NA, color = "gray25",
+          linewidth = 0.6) +
+  geom_sf(data = puntos, color = "#800020",
+          size = 0.4, alpha = 0.7) +
+  geom_sf_text(data = cuadrantes, aes(label = n_puntos),
+               color = "gray20", size = 3,
+               family = "Times New Roman") +
+  scale_fill_gradient(low = "white", high = "#B8A0A8",
+                      name = "Puntos por\ncuadrante") +
+  labs(
+    title = "Distribución espacial de alertas por cuadrantes",
+    subtitle = "Cuadrícula regular de 5 x 5",
+    x = "Este (m)", y = "Norte (m)",
+    caption = paste0(
+      "Puntos observados: ", nrow(puntos),
+      " | Cuadrantes: ", nrow(cuadrantes),
+      " | Área: ", round(area_ventana, 2), " km²",
+      "\nFuente: Global Forest Watch"
+    )
+  ) +
+  coord_sf(datum = st_crs(puntos), expand = FALSE) +
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5, size = 14),
+    plot.subtitle = element_text(hjust = 0.5, size = 11),
+    plot.caption = element_text(size = 9),
+    legend.position = "right"
+  )
+
+prueba_cuadrantes <- quadrat.test(
+  patron,
+  nx = 5,
+  ny = 5
+)
+
+prueba_cuadrantes
+
+```
+
+**Interpretación.** La prueba de cuadrantes obtuvo un estadístico de `r round(unname(prueba_cuadrantes$statistic),2)` y un valor p de `r format.pval(prueba_cuadrantes$p.value,digits=3,eps=1e-16)`. Se `r if(prueba_cuadrantes$p.value<0.05) "rechaza" else "no rechaza"` la hipótesis de aleatoriedad espacial completa. El contraste evalúa la homogeneidad respecto al área disponible de cada cuadrante, no solamente la igualdad de conteos.
+
+## 1.7. Funciones de distancia G y F
+
+```{r seccion_14}
+
+funcion_G <- Gest(patron)
+
+par(
+  family = "Times New Roman",
+  mar = c(5, 5, 4, 2),
+  cex.axis = 1.1,
+  cex.lab = 1.2
+)
+
+plot(
+  funcion_G,
+  main = "Función G: distancia al vecino más cercano",
+  xlab = "Distancia (m)",
+  ylab = "Proporción acumulada",
+  cex.main = 1.3,
+  cex.lab = 1.2,
+  cex.axis = 1.1,
+  lwd = 2,
+  legend = FALSE
+)
+
+legend(
+  "topleft",
+  legend = expression(
+    G[km](r) ~ "- Kaplan-Meier",
+    G[bord](r) ~ "- Corrección de borde",
+    G[han](r) ~ "- Hanisch",
+    G[pois](r) ~ "- Poisson teórico"
+  ),
+  col = c("black", "#CC7890", "#65A77A", "#3996B5"),
+  lty = c(1, 2, 3, 4),
+  lwd = 2,
+  cex = 1,
+  bty = "n",
+  seg.len = 3
+)
+
+```
+
+```{r simulacion-G, include=FALSE}
+set.seed(123)
+
+envolvente_G <- envelope(
+  patron,
+  Gest,
+  nsim = 99,
+  verbose = FALSE,
+  simulate = expression(
+    rpoispp(intensidad_m2, win = ventana)
+  )
+)
+```
+
+```{r grafico-envolvente-G}
+plot(
+  envolvente_G,
+  main = "Función G: comparación con patrones aleatorios",
+  xlab = "Distancia (m)",
+  ylab = "Proporción acumulada",
+  cex.main = 1.3,
+  cex.lab = 1.2,
+  cex.axis = 1.1,
+  lwd = 2,
+  legend = FALSE
+)
+
+legend(
+  "topleft",
+  legend = c("Función G observada", "Envolvente CSR"),
+  col = c("#800020", "gray60"),
+  lty = c(1, 2),
+  lwd = c(2, 2),
+  cex = 1,
+  bty = "n"
+)
+
+funcion_F <- Fest(patron)
+
+par(
+  family = "Times New Roman",
+  mar = c(5, 5, 4, 2),
+  cex.axis = 1.1,
+  cex.lab = 1.2
+)
+
+plot(
+  funcion_F,
+  main = "Función F: distancia al punto más cercano",
+  xlab = "Distancia (m)",
+  ylab = "Proporción acumulada",
+  cex.main = 1.3,
+  cex.lab = 1.2,
+  cex.axis = 1.1,
+  lwd = 2,
+  legend = FALSE
+)
+
+legend(
+  "topleft",
+  legend = expression(
+    F[rs](r) ~ "- Estimación empírica",
+    F[pois](r) ~ "- Poisson teórico"
+  ),
+  col = c("black", "#3996B5"),
+  lty = c(1, 4),
+  lwd = 2,
+  cex = 1,
+  bty = "n"
+)
+
+```
+
+```{r simulacion-F, include=FALSE}
+set.seed(123)
+
+envolvente_F <- envelope(
+  patron,
+  Fest,
+  nsim = 99,
+  verbose = FALSE,
+  simulate = expression(
+    rpoispp(intensidad_m2, win = ventana)
+  )
+)
+```
+
+```{r grafico-envolvente-F}
+plot(
+  envolvente_F,
+  main = "Función F: comparación con patrones aleatorios",
+  xlab = "Distancia (m)",
+  ylab = "Proporción acumulada",
+  family = "Times New Roman",
+  cex.main = 1.3,
+  cex.lab = 1.2,
+  cex.axis = 1.1,
+  lwd = 2,
+  legend = FALSE
+)
+
+legend(
+  "topleft",
+  legend = c(
+    expression(F[obs](r) ~ "- Función F observada"),
+    expression(F[sim](r) ~ "- Promedio de simulaciones"),
+    "Envolvente CSR (99 simulaciones)"
+  ),
+  col = c("black", "#CC7890", "gray60"),
+  lty = c(1, 2, 1),
+  lwd = c(2, 2, 8),
+  cex = 1,
+  bty = "n"
+)
+
+```
+
+**Interpretación conjunta.** La función G muestra una mayor proporción de eventos con vecinos próximos que la referencia de Poisson homogéneo, mientras que F muestra que existen ubicaciones del territorio relativamente alejadas de los eventos. Ambas respuestas son compatibles con concentraciones espaciales separadas por espacios con menor incidencia. Las envolventes de 99 simulaciones son puntuales; no constituyen una prueba global simultánea para todas las distancias.
+
+## 1.8. DBSCAN
+
+```{r seccion_15}
+coordenadas <- st_coordinates(puntos)
+
+distancias_knn <- kNNdist(coordenadas, k = 5)
+
+plot(
+  sort(distancias_knn),
+  type = "l",
+  lwd = 2,
+  col = "#800020",
+  main = "Distancia a los 5 vecinos más cercanos",
+  xlab = "Puntos ordenados",
+  ylab = "Distancia (m)"
+)
+
+summary(distancias_knn)
+
+quantile(
+  distancias_knn,
+  probs = c(0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
+)
+
+dbscan_200 <- dbscan(coordenadas, eps = 200, minPts = 5)
+
+dbscan_400 <- dbscan(coordenadas, eps = 400, minPts = 5)
+
+dbscan_700 <- dbscan(coordenadas, eps = 700, minPts = 5)
+
+resumen_dbscan <- data.frame(
+  Escenario = c("200 m", "400 m", "700 m"),
+  Agrupamientos = c(
+    length(setdiff(unique(dbscan_200$cluster), 0)),
+    length(setdiff(unique(dbscan_400$cluster), 0)),
+    length(setdiff(unique(dbscan_700$cluster), 0))
+  ),
+  Ruido = c(
+    sum(dbscan_200$cluster == 0),
+    sum(dbscan_400$cluster == 0),
+    sum(dbscan_700$cluster == 0)
+  )
+)
+
+resumen_dbscan$Agrupados_pct <- 100 * (1 - resumen_dbscan$Ruido/nrow(puntos))
+knitr::kable(resumen_dbscan, digits=2)
+
+tamanos_grupos <- function(resultado) {
+  sort(
+    table(resultado$cluster[resultado$cluster != 0]),
+    decreasing = TRUE
+  )
+}
+
+tamanos_200 <- tamanos_grupos(dbscan_200)
+tamanos_400 <- tamanos_grupos(dbscan_400)
+tamanos_700 <- tamanos_grupos(dbscan_700)
+
+knitr::kable(data.frame(Escenario=c("200 m","400 m","700 m"), Mediana=sapply(list(tamanos_200,tamanos_400,tamanos_700),median), Maximo=sapply(list(tamanos_200,tamanos_400,tamanos_700),max)), digits=1)
+
+puntos_200 <- puntos
+puntos_200$grupo <- dbscan_200$cluster
+
+tamanos <- puntos_200 |>
+  st_drop_geometry() |>
+  filter(grupo != 0) |>
+  count(grupo, name = "n_puntos")
+
+puntos_200 <- puntos_200 |>
+  left_join(tamanos, by = "grupo")
+
+agrupados <- puntos_200 |> filter(grupo != 0)
+ruido <- puntos_200 |> filter(grupo == 0)
+
+n_total <- nrow(puntos_200)
+n_grupos <- nrow(tamanos)
+n_agrupados <- nrow(agrupados)
+n_ruido <- nrow(ruido)
+
+ggplot() +
+  geom_sf(
+    data = limite,
+    fill = "gray98",
+    color = "gray25",
+    linewidth = 0.75
+  ) +
+  
+  geom_sf(
+    data = agrupados,
+    aes(color = n_puntos),
+    size = 1.5,
+    alpha = 0.9
+  ) +
+  
+  geom_sf(
+    data = ruido,
+    color = "gray55",
+    size = 1.1,
+    alpha = 0.8
+  ) +
+  
+  scale_color_gradient(
+    low = "#F4B6B6",
+    high = "#800000",
+    name = "Puntos por\nagrupamiento"
+  ) +
+  
+  labs(
+    title = "Intensidad de los agrupamientos de alertas de deforestación",
+    subtitle = "DBSCAN | eps = 200 m | minPts = 5",
+    x = "Este (m)",
+    y = "Norte (m)",
+    caption = paste0(
+      n_grupos, " agrupamientos | ",
+      n_agrupados, " puntos agrupados | ",
+      n_ruido, " puntos de ruido\n",
+      "Fuente: Global Forest Watch"
+    )
+  ) +
+  
+  annotate(
+    "label",
+    x = Inf, y = Inf,
+    label = paste0(
+      "Puntos analizados: ", n_total,
+      "\nAgrupamientos: ", n_grupos,
+      "\nPuntos agrupados: ", n_agrupados,
+      " (", round(n_agrupados/n_total*100, 1), "%)",
+      "\nPuntos de ruido: ", n_ruido,
+      " (", round(n_ruido/n_total*100, 1), "%)"
+    ),
+    hjust = 1.05,
+    vjust = 1.1,
+    size = 3.2,
+    family = "Times New Roman",
+    fill = "white"
+  ) +
+  
+  coord_sf(datum = st_crs(puntos), expand = TRUE) +
+  
+  theme_minimal(base_family = "Times New Roman") +
+  theme(
+    text = element_text(family = "Times New Roman"),
+    plot.title = element_text(face = "bold", size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 11, hjust = 0.5),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 9),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 10),
+    legend.text = element_text(size = 9),
+    panel.border = element_rect(
+      color = "gray45", fill = NA, linewidth = 0.4
+    ),
+    plot.caption = element_text(size = 9, hjust = 1)
+  )
+```
+
+**Interpretación.** Con una vecindad de 200 m y un mínimo de cinco puntos, DBSCAN identifica `r n_grupos` agrupamientos que reúnen `r round(100*n_agrupados/n_total,1)` % de los eventos. El `r round(100*n_ruido/n_total,1)` % restante no pertenece a agrupamientos con esa configuración; estos puntos no son errores ni necesariamente eventos aislados a otras escalas. Al ampliar la vecindad a 400 y 700 m se evalúa la integración de concentraciones próximas. Se conserva 200 m para representar focos localizados, sin afirmar que sea un parámetro óptimo único.
+
+## 1.9. Conclusiones
+
+- La pérdida de cobertura arbórea presenta una distribución espacial heterogénea, con concentraciones locales y sectores con menor frecuencia de eventos. Las funciones G y F y la prueba de cuadrantes respaldan esta interpretación frente a una referencia homogénea.
+- DBSCAN permite identificar `r n_grupos` concentraciones a una escala de vecindad de 200 m, útiles para orientar la revisión espacial de los focos registrados.
+- La distribución acumulada no permite determinar si las pérdidas se expandieron en el tiempo ni identificar sus causas. La disponibilidad de bosque, los cuerpos de agua y otras diferencias ambientales pueden explicar parte del contraste con la aleatoriedad homogénea. Los resultados describen localizaciones de pérdida de cobertura arbórea y no necesariamente deforestación permanente.
